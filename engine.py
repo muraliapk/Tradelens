@@ -1,10 +1,10 @@
 """
-engine.py - TrendLens analysis engine.
+engine.py - TrendLens analysis engine (Upgraded with S/R, Volume Price Action & Smart Plan).
 
 Pure pandas / numpy. No network, no Streamlit. Everything here can be tested
 on any OHLCV DataFrame (columns: Open, High, Low, Close, Volume).
 
-It covers 12 analysis modules plus a BTST (buy today, sell tomorrow) scorer:
+It covers 12 analysis modules + S/R + Volume Price Action + Smart Trade Plan + BTST scorer:
 
   1  Market Bias                    -> market_bias()
   2  Confidence (confluence) score  -> confidence_module()
@@ -18,6 +18,9 @@ It covers 12 analysis modules plus a BTST (buy today, sell tomorrow) scorer:
  10  Multi-Timeframe Alignment      -> mtf_module()
  11  Liquidity Participation        -> liquidity_module()
  12  Strategic Market Context       -> context_module()
+  +  Clustered Support/Resistance   -> sr_levels_module()
+  +  Volume + Price Action Signals  -> price_action_volume_module()
+  +  S/R-based Smart Trade Plan     -> smart_trade_plan()
 
 IMPORTANT: every score here is a rule-based heuristic. "Confidence" is a
 confluence score (how many signals agree), NOT a statistical probability.
@@ -537,7 +540,6 @@ def zone_module(df: pd.DataFrame, lookback: int = 200) -> dict:
     if near_s:
         bits.append(desc(near_s, "Supply"))
     summary = "; ".join(bits) if bits else "No clean unmitigated zones nearby."
-    # keep a handful for charting
     chart = sorted(zones, key=lambda z: abs((z["low"] + z["high"]) / 2 - px))[:6]
     return {"score": score, "nearest_demand": near_d, "nearest_supply": near_s, "zones": chart,
             "summary": summary}
@@ -820,6 +822,209 @@ def verdict_module(bias: dict, conf: dict) -> dict:
 
 
 # --------------------------------------------------------------------------
+# Support & Resistance (clustered pivots + volume weight)
+# --------------------------------------------------------------------------
+def sr_levels_module(df: pd.DataFrame, swings=None, lookback: int = 200) -> dict:
+    d = df.tail(lookback)
+    px = float(d["Close"].iloc[-1])
+    atr_now = fnum(atr(df, 14).iloc[-1])
+    tol = max(0.5 * atr_now, px * 0.005) if isnum(atr_now) and atr_now > 0 else px * 0.008
+
+    if swings is None:
+        swings = swing_points(d, k=3)
+    highs, lows = swings
+
+    vol_ma = d["Volume"].rolling(20).mean()
+    raw_pts = []
+    for ts, price in highs + lows:
+        if ts in d.index:
+            v = float(d.loc[ts, "Volume"])
+            vm = fnum(vol_ma.loc[ts])
+            rv = v / vm if isnum(vm) and vm > 0 else 1.0
+            raw_pts.append((price, rv, ts))
+
+    clusters: List[dict] = []
+    for price, rv, ts in sorted(raw_pts, key=lambda x: x[0]):
+        placed = False
+        for cl in clusters:
+            if abs(price - cl["level"]) <= tol:
+                cl["prices"].append(price)
+                cl["rvols"].append(rv)
+                cl["level"] = float(np.mean(cl["prices"]))
+                cl["touches"] += 1
+                placed = True
+                break
+        if not placed:
+            clusters.append({"level": float(price), "prices": [price], "rvols": [rv], "touches": 1})
+
+    levels = []
+    for cl in clusters:
+        avg_rv = float(np.mean(cl["rvols"]))
+        strength = round(cl["touches"] * (1.0 + 0.5 * min(avg_rv, 2.5)), 2)
+        levels.append({
+            "level": round(cl["level"], 2),
+            "touches": cl["touches"],
+            "avg_rvol": round(avg_rv, 2),
+            "strength": strength,
+            "dist_pct": round((cl["level"] / px - 1.0) * 100.0, 2),
+        })
+
+    supports = sorted([x for x in levels if x["level"] < px * 0.998], key=lambda x: px - x["level"])
+    resistances = sorted([x for x in levels if x["level"] > px * 1.002], key=lambda x: x["level"] - px)
+
+    return {
+        "supports": supports[:3],
+        "resistances": resistances[:3],
+        "s1": supports[0] if supports else None,
+        "s2": supports[1] if len(supports) > 1 else None,
+        "r1": resistances[0] if resistances else None,
+        "r2": resistances[1] if len(resistances) > 1 else None,
+    }
+
+
+# --------------------------------------------------------------------------
+# Volume + Price Action Signal Detector
+# --------------------------------------------------------------------------
+def price_action_volume_module(df: pd.DataFrame, sr: dict) -> dict:
+    o1, h1, l1, c1 = (float(df[k].iloc[-1]) for k in ("Open", "High", "Low", "Close"))
+    o2, h2, l2, c2 = (float(df[k].iloc[-2]) for k in ("Open", "High", "Low", "Close"))
+    a = fnum(atr(df, 14).iloc[-1])
+    if not isnum(a) or a <= 0:
+        a = max(h1 - l1, c1 * 0.01)
+    rng = max(h1 - l1, 1e-9)
+    body = abs(c1 - o1)
+    upper_wick = h1 - max(o1, c1)
+    lower_wick = min(o1, c1) - l1
+    clv = (c1 - l1) / rng
+
+    rvol = float("nan")
+    if has_volume(df):
+        base = fnum(df["Volume"].iloc[-21:-1].mean())
+        rvol = float(df["Volume"].iloc[-1]) / base if isnum(base) and base > 0 else float("nan")
+    vol_strong = isnum(rvol) and rvol >= 1.3
+    vol_ok = (not isnum(rvol)) or rvol >= 1.0
+
+    patterns = []
+    signal = "WAIT"
+
+    s1 = sr["s1"]["level"] if sr["s1"] else None
+    r1 = sr["r1"]["level"] if sr["r1"] else None
+    near_s1 = s1 is not None and abs(l1 - s1) <= 0.6 * a
+    near_r1 = r1 is not None and abs(h1 - r1) <= 0.6 * a
+
+    # Bullish Price Action + Volume
+    if c1 > o1 and body / rng >= 0.55 and r1 is not None and c2 <= r1 < c1:
+        patterns.append("Resistance Breakout" + (" + High Volume" if vol_strong else " (Low Volume)"))
+        if vol_strong:
+            signal = "BUY (Breakout)"
+    if lower_wick >= 1.5 * max(body, rng * 0.1) and clv >= 0.6 and near_s1:
+        patterns.append("Support Pin Bar / Hammer" + (" + Volume" if vol_ok else ""))
+        if vol_ok and signal == "WAIT":
+            signal = "BUY (Support Bounce)"
+    if c2 < o2 and c1 > o1 and c1 >= o2 and o1 <= c2:
+        patterns.append("Bullish Engulfing" + (" + Volume" if vol_ok else ""))
+        if vol_ok and signal == "WAIT":
+            signal = "BUY (Engulfing)"
+
+    # Bearish Price Action + Volume
+    if c1 < o1 and body / rng >= 0.55 and s1 is not None and c2 >= s1 > c1:
+        patterns.append("Support Breakdown" + (" + High Volume" if vol_strong else " (Low Volume)"))
+        if vol_strong:
+            signal = "SELL (Breakdown)"
+    if upper_wick >= 1.5 * max(body, rng * 0.1) and clv <= 0.4 and near_r1:
+        patterns.append("Resistance Rejection / Shooting Star")
+        if vol_ok and signal == "WAIT":
+            signal = "SELL (Resistance Rejection)"
+    if c2 > o2 and c1 < o1 and c1 <= o2 and o1 >= c2:
+        patterns.append("Bearish Engulfing" + (" + Volume" if vol_ok else ""))
+        if vol_ok and signal == "WAIT":
+            signal = "SELL (Engulfing)"
+
+    if not patterns:
+        patterns.append("No clear candle trigger yet - wait near S1/R1")
+
+    return {
+        "signal": signal,
+        "patterns": patterns,
+        "rvol": rvol,
+        "vol_confirmed": vol_strong,
+        "candle_close_pos": round(clv * 100.0, 0),
+    }
+
+
+# --------------------------------------------------------------------------
+# S/R & Price Action based Entry / Stop Loss / Target Plan
+# --------------------------------------------------------------------------
+def smart_trade_plan(df: pd.DataFrame, bias: dict, sr: dict, pa: dict, atr_now: float) -> dict:
+    px = float(df["Close"].iloc[-1])
+    if not isnum(atr_now) or atr_now <= 0:
+        atr_now = px * 0.015
+    s1 = sr["s1"]["level"] if sr["s1"] else px - 1.5 * atr_now
+    s2 = sr["s2"]["level"] if sr["s2"] else s1 - 1.5 * atr_now
+    r1 = sr["r1"]["level"] if sr["r1"] else px + 1.5 * atr_now
+    r2 = sr["r2"]["level"] if sr["r2"] else r1 + 1.5 * atr_now
+
+    sig = pa["signal"]
+    if sig.startswith("BUY") or (sig == "WAIT" and bias["score"] >= 15):
+        side = "LONG"
+        if sig.startswith("BUY"):
+            status = "ACTIVE"
+            entry = px
+            entry_note = f"Active {sig} near {px:.2f}"
+        elif (px - s1) <= 0.8 * atr_now:
+            status = "WATCH (Near Support)"
+            entry = px
+            entry_note = f"Near S1 ({s1:.2f}) - enter on bullish candle close with RVOL > 1.2"
+        else:
+            status = "WAIT (Trigger)"
+            entry = round(r1 + 0.1 * atr_now, 2)
+            entry_note = f"Wait for pullback to S1 ({s1:.2f}) OR volume breakout above R1 ({r1:.2f})"
+
+        raw_stop = s1 - 0.3 * atr_now if entry > s1 else s2 - 0.3 * atr_now
+        stop = max(raw_stop, entry - 2.2 * atr_now)
+        stop = min(stop, entry - 0.6 * atr_now)
+        risk = max(entry - stop, 0.01)
+
+        t1 = r1 if (r1 - entry) >= 1.2 * risk else entry + 1.5 * risk
+        t2 = r2 if (r2 - entry) >= 2.0 * risk else entry + 2.5 * risk
+    else:
+        side = "SHORT"
+        if sig.startswith("SELL"):
+            status = "ACTIVE"
+            entry = px
+            entry_note = f"Active {sig} near {px:.2f}"
+        elif (r1 - px) <= 0.8 * atr_now:
+            status = "WATCH (Near Resistance)"
+            entry = px
+            entry_note = f"Near R1 ({r1:.2f}) - short on bearish rejection with RVOL > 1.2"
+        else:
+            status = "WAIT (Trigger)"
+            entry = round(s1 - 0.1 * atr_now, 2)
+            entry_note = f"Wait for bounce to R1 ({r1:.2f}) OR volume breakdown below S1 ({s1:.2f})"
+
+        raw_stop = r1 + 0.3 * atr_now if entry < r1 else r2 + 0.3 * atr_now
+        stop = min(raw_stop, entry + 2.2 * atr_now)
+        stop = max(stop, entry + 0.6 * atr_now)
+        risk = max(stop - entry, 0.01)
+
+        t1 = s1 if (entry - s1) >= 1.2 * risk else entry - 1.5 * risk
+        t2 = s2 if (entry - s2) >= 2.0 * risk else entry - 2.5 * risk
+
+    return {
+        "side": side,
+        "status": status,
+        "entry": round(entry, 2),
+        "stop": round(stop, 2),
+        "t1": round(t1, 2),
+        "t2": round(t2, 2),
+        "risk_pct": round(risk / entry * 100.0, 2),
+        "rr_t1": round(abs(t1 - entry) / risk, 2),
+        "rr_t2": round(abs(t2 - entry) / risk, 2),
+        "entry_note": entry_note,
+    }
+
+
+# --------------------------------------------------------------------------
 # full analysis
 # --------------------------------------------------------------------------
 def analyze(frames: Dict[str, pd.DataFrame], primary: str = "1d",
@@ -855,12 +1060,17 @@ def analyze(frames: Dict[str, pd.DataFrame], primary: str = "1d",
     if verdict["actionable"]:
         plan = trade_plan(df, "long" if bias["score"] > 0 else "short", swings, zones, atr_now, ema_fast)
 
+    sr = sr_levels_module(df, swings)
+    pa = price_action_volume_module(df, sr)
+    smart_plan = smart_trade_plan(df, bias, sr, pa, atr_now)
+
     return {
         "ok": True, "primary": primary, "price": px, "asof": df.index[-1], "atr": atr_now,
         "bias": bias, "confidence": conf, "verdict": verdict, "trend": trend,
         "momentum": mom, "phase": phase, "volatility": vol, "structure": struct,
         "zones": zones, "mtf": mtf, "liquidity": liq, "context": ctx, "plan": plan,
         "swings": swings, "ema_lengths": trend.get("lengths"),
+        "sr": sr, "price_action": pa, "smart_plan": smart_plan,
     }
 
 
@@ -932,6 +1142,12 @@ def btst_snapshot(df: pd.DataFrame) -> Optional[dict]:
     if has_volume(df):
         base = fnum(df["Volume"].iloc[-21:-1].mean())
         rvol = float(df["Volume"].iloc[-1]) / base if isnum(base) and base > 0 else float("nan")
+
+    sr = sr_levels_module(df)
+    pa = price_action_volume_module(df, sr)
+    s1 = sr["s1"]["level"] if sr["s1"] else float("nan")
+    r1 = sr["r1"]["level"] if sr["r1"] else float("nan")
+
     day_chg = (px / prev - 1.0) * 100.0
     flags = []
     if isnum(r) and r > 78:
@@ -944,20 +1160,29 @@ def btst_snapshot(df: pd.DataFrame) -> Optional[dict]:
         flags.append("Long upper wick - sellers near the high")
     if isnum(rvol) and rvol < 1.0:
         flags.append("Volume below average")
+    if isnum(r1) and 0 < (r1 - px) < 0.6 * a and not pa["signal"].startswith("BUY (Breakout)"):
+        flags.append(f"Resistance R1 close overhead ({r1:.2f})")
 
-    stop = max(lo - 0.1 * a, px - 1.5 * a)
+    if isnum(s1) and 0 < (px - s1) <= 1.8 * a:
+        stop = max(s1 - 0.25 * a, px - 1.5 * a)
+    else:
+        stop = max(lo - 0.1 * a, px - 1.5 * a)
     stop = min(stop, px - 0.5 * a)
+
     risk = px - stop
     t1, t2 = px + 0.8 * a, px + 1.5 * a
     rr1 = (t1 - px) / risk if risk > 0 else float("nan")
     if isnum(rr1) and rr1 < 1.0:
         flags.append(f"Poor reward/risk to T1 ({rr1:.1f})")
+
     return {
         "score": score, "rating": btst_rating(score), "components": last.round(1).to_dict(),
         "price": px, "day_chg": day_chg, "rvol": rvol, "rsi": r, "adx": fnum(ax.iloc[-1]),
         "atr": a, "atr_pct": a / px * 100.0, "stop": stop, "t1": t1, "t2": t2,
         "risk_per_share": risk, "risk_pct": risk / px * 100.0, "rr_t1": rr1,
         "rr_t2": (t2 - px) / risk if risk > 0 else float("nan"), "flags": flags,
+        "sr": sr, "s1": s1, "r1": r1, "pa_signal": pa["signal"],
+        "pa_patterns": pa["patterns"], "vol_confirmed": pa["vol_confirmed"],
         "asof": df.index[-1],
     }
 
@@ -1011,8 +1236,12 @@ def scan_btst(data: Dict[str, pd.DataFrame], threshold: float = 70.0, cost_pct: 
             continue
         rows.append({
             "Symbol": sym, "Score": round(snap["score"], 0), "Rating": snap["rating"],
+            "PA Signal": snap["pa_signal"],
+            "Vol OK": "鉁�" if snap["vol_confirmed"] else "鈥�",
             "Price": round(snap["price"], 2), "Day %": round(snap["day_chg"], 2),
             "RVOL": round(snap["rvol"], 2) if isnum(snap["rvol"]) else float("nan"),
+            "S1": round(snap["s1"], 2) if isnum(snap["s1"]) else float("nan"),
+            "R1": round(snap["r1"], 2) if isnum(snap["r1"]) else float("nan"),
             "RSI": round(snap["rsi"], 0), "ADX": round(snap["adx"], 0),
             "Stop": round(snap["stop"], 2), "T1": round(snap["t1"], 2), "T2": round(snap["t2"], 2),
             "R:R (T1)": round(snap["rr_t1"], 2), "Risk %": round(snap["risk_pct"], 2),
