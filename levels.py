@@ -36,9 +36,10 @@ OHLCV = ["Open", "High", "Low", "Close", "Volume"]
 MIN_BARS = 60
 NAN = float("nan")
 
-LOOKBACK = {"1d": 260, "1wk": 200, "1h": 300, "15m": 320}      # bars used to find zones
-PROFILE_BARS = {"1d": 120, "1wk": 104, "1h": 200, "15m": 300}  # bars in the displayed volume profile
-ANCHOR_BARS = {"1d": 60, "1wk": 40, "1h": 120, "15m": 150}     # window for the anchored-VWAP swing
+LOOKBACK = {"1d": 260, "1wk": 200, "1h": 300, "15m": 320, "5m": 450}      # bars used to find zones
+PROFILE_BARS = {"1d": 120, "1wk": 104, "1h": 200, "15m": 300, "5m": 375}  # bars in the displayed volume profile
+ANCHOR_BARS = {"1d": 60, "1wk": 40, "1h": 120, "15m": 150, "5m": 150}     # window for the anchored-VWAP swing
+INTRADAY = ("5m", "15m", "1h")
 
 
 # --------------------------------------------------------------------------
@@ -191,7 +192,7 @@ def _ref_points(df: pd.DataFrame, tf: str, daily: Optional[pd.DataFrame], formin
     src = daily if (daily is not None and len(daily)) else (df if tf == "1d" else None)
     if src is None:
         return pts
-    if tf in ("1h", "15m"):
+    if tf in INTRADAY:
         comp = src[src.index.normalize() < last_date]
     else:
         comp = src.iloc[:-1] if forming else src
@@ -490,7 +491,7 @@ def volume_module(d: pd.DataFrame, atr_s: pd.Series, tf: str, forming: bool, tre
 
     # ---- VWAP lines -------------------------------------------------------
     vw: dict = {}
-    if tf in ("15m", "1h"):
+    if tf in INTRADAY:
         vw["session"] = _session_vwap(d)
     a_n = min(ANCHOR_BARS.get(tf, 60), len(d))
     seg = d.iloc[-a_n:]
@@ -822,6 +823,30 @@ def _plan(price: float, atr: float, zones: List[dict], trend: float, vol: dict, 
         cands.append(("short", "breakdown", bdn[0]))
 
     vol_ok = vol.get("available", False)
+
+    # a breakout / breakdown that has ALREADY closed beyond its zone on convincing volume: enter now, not later
+    zmap = {z["id"]: z for z in zones}
+    seen_side = set()
+    for e in sorted(pa["events"], key=lambda ev: (ev["bars_ago"], -ev["quality"])):
+        if not e["final"] or e["bars_ago"] > 1 or e["quality"] < 55 or e["zone_id"] not in zmap:
+            continue
+        if e["name"].startswith("Breakout") and e["bias"] == "bull":
+            side_n = "long"
+        elif e["name"].startswith("Breakdown") and e["bias"] == "bear":
+            side_n = "short"
+        else:
+            continue
+        zz = zmap[e["zone_id"]]
+        if side_n in seen_side or zz["strength"] < 40:
+            continue
+        if side_n == "long" and not (zz["high"] < price <= zz["high"] + 0.9 * atr):
+            continue
+        if side_n == "short" and not (zz["low"] - 0.9 * atr <= price < zz["low"]):
+            continue
+        if vol_ok and not (_ok(e["rvol"]) and e["rvol"] >= 1.2):    # a low-volume break is not good enough to act on
+            continue
+        seen_side.add(side_n)
+        cands.append((side_n, "breakout_now", zz))
     setups: List[dict] = []
     for side, kind, z in cands:
         sign = 1 if side == "long" else -1
@@ -849,6 +874,24 @@ def _plan(price: float, atr: float, zones: List[dict], trend: float, vol: dict, 
             trigger = (f"Buy only after a candle CLOSES above {entry:.2f}; stronger if that bar has 1.3x+ "
                        "average volume. A wick above the zone is not a breakout.")
             elo, ehi = z["high"], entry
+        elif kind == "breakout_now":
+            entry = price
+            if side == "long":
+                stop = z["low"] - buf
+                label = "Buy the confirmed breakout"
+                stop_reason = f"back below the broken zone ({z['low']:.2f}) - a failed breakout"
+                trigger = (f"A candle has just closed above {z['high']:.2f}"
+                           + (" on above-average volume" if vol_ok else "") + f". Buy near {entry:.2f}; skip it if "
+                           f"price runs above {z['high'] + 1.2 * atr:.2f} before you get in.")
+                elo, ehi = z["high"], z["high"] + 0.9 * atr
+            else:
+                stop = z["high"] + buf
+                label = "Sell the confirmed breakdown"
+                stop_reason = f"back above the broken zone ({z['high']:.2f}) - a failed breakdown"
+                trigger = (f"A candle has just closed below {z['low']:.2f}"
+                           + (" on above-average volume" if vol_ok else "") + f". Sell near {entry:.2f}; skip it if "
+                           f"price falls below {z['low'] - 1.2 * atr:.2f} before you get in.")
+                elo, ehi = z["low"] - 0.9 * atr, z["low"]
         else:
             entry = z["low"] - 0.1 * atr
             stop = z["high"] + buf
@@ -867,7 +910,9 @@ def _plan(price: float, atr: float, zones: List[dict], trend: float, vol: dict, 
 
         # status / readiness
         conf = _confirmation(pa, sign, z) if kind in ("pullback", "rejection") else None
-        if kind in ("pullback", "rejection"):
+        if kind == "breakout_now":
+            status, ready = f"READY - bar closed {'above' if side == 'long' else 'below'} the zone (breakout confirmed)", True
+        elif kind in ("pullback", "rejection"):
             inside = z["low"] <= price <= z["high"]
             if conf is not None:
                 status, ready = f"READY - {conf['name']} at the zone", True
@@ -895,7 +940,7 @@ def _plan(price: float, atr: float, zones: List[dict], trend: float, vol: dict, 
             q -= 10.0
         if risk_atr > 2.0:
             q -= 15.0
-        if conf is not None:
+        if conf is not None or kind == "breakout_now":
             q += 8.0
         strong_hurdle = [h for h in tg["hurdles"] if h["strength"] >= 50]
         if strong_hurdle:
@@ -922,6 +967,9 @@ def _plan(price: float, atr: float, zones: List[dict], trend: float, vol: dict, 
             checks.append(("Volume pressure (no volume data for this symbol)", False))
         if kind in ("pullback", "rejection"):
             checks.append(("A confirming candle has closed at the zone", conf is not None))
+        elif kind == "breakout_now":
+            checks.append((f"A bar has closed {'above' if side == 'long' else 'below'} the zone"
+                           + (" on above-average volume" if vol_ok else ""), True))
         else:
             checks.append((f"A bar has closed {'above' if side == 'long' else 'below'} the zone on volume (not yet)", False))
         if z["flipped"]:
