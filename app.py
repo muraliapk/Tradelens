@@ -39,6 +39,8 @@ GREEN, GREEN_UP, SAND, PURPLE = "#1F3D2B", "#294A36", "#E8DCC4", "#8B5CF6"
 MUTED = "#B9B19B"                     # sand toned down for secondary text
 MINT, ROSE = "#5FBF86", "#F28B82"     # on green backgrounds
 MINT_D, ROSE_D = "#1B6B3A", "#9B2C25"  # on sand backgrounds
+# The chart alone uses the standard trading-chart pair (up = green, down = red), bright enough to read on the green page.
+CHART_UP, CHART_DOWN = "#0ECB81", "#F6465D"
 
 # Nifty 50 as per NSE Indices (Dec 2025 list; NSE reviews it every March / September - edit it in Settings).
 NIFTY50 = [
@@ -380,8 +382,8 @@ def trade_chart(df: pd.DataFrame, tf: str, lines, atr: float = None):
     fig = go.Figure()
     fig.add_trace(go.Candlestick(
         x=d.index, open=d["Open"], high=d["High"], low=d["Low"], close=d["Close"], showlegend=False, name="Price",
-        increasing=dict(line=dict(color=SAND, width=1), fillcolor=SAND),
-        decreasing=dict(line=dict(color=SAND, width=1), fillcolor=GREEN)))
+        increasing=dict(line=dict(color=CHART_UP, width=1), fillcolor=CHART_UP),
+        decreasing=dict(line=dict(color=CHART_DOWN, width=1), fillcolor=CHART_DOWN)))
     ylo, yhi = float(d["Low"].min()), float(d["High"].max())
     ref = lines[0][1] if lines else None
     for label, y, color, tcolor, dash in lines:
@@ -411,9 +413,9 @@ def trade_chart(df: pd.DataFrame, tf: str, lines, atr: float = None):
 
 def plan_lines(entry, stop, t1, t2, side):
     return [("ENTRY", entry, PURPLE, "#FFFFFF", "solid"),
-            ("STOP-LOSS", stop, ROSE, "#3A0F0C", "dash"),
-            ("TARGET 1", t1, MINT, "#0F2A1A", "dot"),
-            ("TARGET 2", t2, MINT, "#0F2A1A", "dot")]
+            ("STOP-LOSS", stop, CHART_DOWN, "#2B0A10", "dash"),
+            ("TARGET 1", t1, CHART_UP, "#06281B", "dot"),
+            ("TARGET 2", t2, CHART_UP, "#06281B", "dot")]
 
 
 # --------------------------------------------------------------------------
@@ -854,8 +856,9 @@ def render_analyze():
 # --------------------------------------------------------------------------
 def plot_btst_chart(df: pd.DataFrame, snap: dict):
     d = df.tail(70)
-    lines = [("ENTRY", snap["price"], PURPLE, "#FFFFFF", "solid"), ("STOP-LOSS", snap["stop"], ROSE, "#3A0F0C", "dash"),
-             ("TARGET 1", snap["t1"], MINT, "#0F2A1A", "dot"), ("TARGET 2", snap["t2"], MINT, "#0F2A1A", "dot")]
+    lines = [("ENTRY", snap["price"], PURPLE, "#FFFFFF", "solid"),
+             ("STOP-LOSS", snap["stop"], CHART_DOWN, "#2B0A10", "dash"),
+             ("TARGET 1", snap["t1"], CHART_UP, "#06281B", "dot"), ("TARGET 2", snap["t2"], CHART_UP, "#06281B", "dot")]
     return trade_chart(d, "1d", lines, None)
 
 
