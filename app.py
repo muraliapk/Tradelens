@@ -3,14 +3,16 @@ Market Lens - personal market analysis tool (Streamlit).
 
 Run locally:  streamlit run app.py
 Files:  app.py (this page) · advisor.py (decides BUY side / SELL side / wait / avoid) ·
-        journal.py (freezes + tracks every call, scanner) · levels.py (support / resistance, volume, price action) ·
-        engine.py (trend, momentum, volatility ... + BTST scorer)
+        journal.py (freezes + tracks every call, saves to GitHub, scanner) · levels.py (support / resistance, volume,
+        price action) · engine.py (trend, momentum, volatility ... + BTST scorer) · feed.py (Yahoo data) ·
+        backtest.py (replays the scanner over past candles) · scan_job.py (background job for GitHub Actions)
 Data: Yahoo Finance via yfinance (free, can lag ~15 min, no guarantees).
 Educational use only - not investment advice.
 """
 import html as _html
 import io
 import math
+import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -23,7 +25,9 @@ import streamlit as st
 import yfinance as yf
 
 import advisor as AD
+import backtest as BT
 import engine as E
+import feed as FD
 import journal as J
 import levels as LV
 
@@ -40,23 +44,16 @@ MUTED = "#B9B19B"                     # sand toned down for secondary text
 MINT, ROSE = "#5FBF86", "#F28B82"     # on green backgrounds
 MINT_D, ROSE_D = "#1B6B3A", "#9B2C25"  # on sand backgrounds
 # The chart alone uses the standard trading-chart pair (up = green, down = red), bright enough to read on the green page.
-CHART_UP, CHART_DOWN = "#0ECB81", "#F6465D"
+CHART_UP, CHART_DOWN = "#089981", "#F23645"      # standard green / red candles (chart sits on a white background)
+LABEL_UP, LABEL_DOWN = "#067A66", "#CF2433"      # darker shades so white text on the price tags is readable
+CHART_BG, CHART_GRID, CHART_TEXT = "#FFFFFF", "#E7E9EE", "#4B5563"
 
-# Nifty 50 as per NSE Indices (Dec 2025 list; NSE reviews it every March / September - edit it in Settings).
-NIFTY50 = [
-    "ADANIENT", "ADANIPORTS", "APOLLOHOSP", "ASIANPAINT", "AXISBANK", "BAJAJ-AUTO", "BAJFINANCE",
-    "BAJAJFINSV", "BEL", "BHARTIARTL", "CIPLA", "COALINDIA", "DRREDDY", "EICHERMOT", "ETERNAL",
-    "GRASIM", "HCLTECH", "HDFCBANK", "HDFCLIFE", "HINDALCO", "HINDUNILVR", "ICICIBANK", "INDIGO",
-    "INFY", "ITC", "JIOFIN", "JSWSTEEL", "KOTAKBANK", "LT", "M&M", "MARUTI", "MAXHEALTH",
-    "NESTLEIND", "NTPC", "ONGC", "POWERGRID", "RELIANCE", "SBILIFE", "SHRIRAMFIN", "SBIN",
-    "SUNPHARMA", "TCS", "TATACONSUM", "TMPV", "TATASTEEL", "TECHM", "TITAN", "TRENT",
-    "ULTRACEMCO", "BSE",
-]
-INDEX_MAP = {"NIFTY 50": "^NSEI", "BANK NIFTY": "^NSEBANK"}
-FRAME_SPECS = {"5m": ("1mo", "5m"), "15m": ("1mo", "15m"), "1h": ("6mo", "1h"), "1d": ("3y", "1d"), "1wk": ("5y", "1wk")}
-TTL = {"5m": 45, "15m": 60, "1h": 150, "1d": 600, "1wk": 1800}       # seconds a download is reused
+NIFTY50 = FD.NIFTY50
+INDEX_MAP = FD.INDEX_MAP
 TF_CHOICES = ["5m", "15m", "1h", "1d"]
-PLOT_CONFIG = {"displayModeBar": False, "scrollZoom": False}
+DEFAULT_TF_INDEX = 1                    # 15m is the default timeframe everywhere
+# Moving the chart is allowed (drag / pinch); it never changes a call because the call is decided from the data, not the view.
+PLOT_CONFIG = {"displayModeBar": False, "scrollZoom": True, "doubleClick": "reset", "responsive": True}
 
 DISCLAIMER = ("**Educational Purpose Only:** Market Lens is strictly for learning and technical analysis. "
               "We are not SEBI-registered advisors, and nothing shown here is financial or trading advice. "
@@ -153,6 +150,19 @@ table.ml-table { border-collapse:collapse; width:100%; font-size:.84rem; }
 table.ml-table th { text-align:left; color:$MUTED; font-weight:700; border-bottom:1px solid rgba(232,220,196,.28); padding:.35rem .5rem; white-space:nowrap; }
 table.ml-table td { padding:.35rem .5rem; border-bottom:1px solid rgba(232,220,196,.1); vertical-align:top; }
 .ml-foot { color:$MUTED; font-size:.78rem; margin-top:1.6rem; text-align:center; }
+[data-testid="stPlotlyChart"] { background:#FFFFFF; border-radius:12px; overflow:hidden; }
+div[class*="st-key-cbox_"] { position:relative; }
+div[class*="st-key-live_"] { position:absolute !important; right:.6rem; bottom:2.3rem; z-index:30; width:auto !important; }
+div[class*="st-key-live_"] button { width:2.7rem; height:2.7rem; min-height:0 !important; padding:0 !important; border-radius:50% !important;
+  background:$PURPLE !important; border:2px solid #FFFFFF !important; box-shadow:0 2px 8px rgba(0,0,0,.4); }
+div[class*="st-key-live_"] button, div[class*="st-key-live_"] button * { color:#FFFFFF !important; font-size:1.3rem !important; font-weight:800 !important; line-height:1 !important; }
+div[class*="st-key-live_"] button:hover { filter:brightness(1.1); }
+.ml-pos { color:$MINT; font-weight:700; } .ml-neg { color:$ROSE; font-weight:700; } .ml-flat { color:$MUTED; }
+.ml-bars { margin:.3rem 0 .6rem 0; }
+.ml-bar-row { display:grid; grid-template-columns:7.2rem 1fr 4.2rem; align-items:center; gap:.5rem; margin:.22rem 0; font-size:.86rem; }
+.ml-bar-track { background:rgba(0,0,0,.22); border-radius:6px; height:.8rem; overflow:hidden; }
+.ml-bar { height:100%; border-radius:6px; } .ml-bar.pos { background:$MINT; } .ml-bar.neg { background:$ROSE; }
+.ml-bar-val { text-align:right; font-variant-numeric:tabular-nums; }
 </style>
 """)
 
@@ -224,86 +234,12 @@ def html_table(df: pd.DataFrame, max_rows: int = 60) -> None:
 
 
 # --------------------------------------------------------------------------
-# data layer (one cache shared by the page and the background scanner)
+# data layer (feed.py - one cache shared by the page, the background scanner and the job)
 # --------------------------------------------------------------------------
-_CACHE: dict = {}
-_CACHE_LOCK = threading.Lock()
-
-
-def to_yf(sym: str) -> str:
-    s = sym.strip().upper()
-    if s in INDEX_MAP:
-        return INDEX_MAP[s]
-    if s.startswith("^") or s.endswith(".NS") or s.endswith(".BO"):
-        return s
-    return s + ".NS"
-
-
-def _history(sym: str, period: str, interval: str) -> pd.DataFrame:
-    for _ in range(2):
-        try:
-            raw = yf.Ticker(sym).history(period=period, interval=interval, auto_adjust=False)
-            df = E.clean_ohlcv(raw)
-            if len(df):
-                return df
-        except Exception:
-            pass
-        time.sleep(1.0)
-    return E.clean_ohlcv(None)
-
-
-def _cache_get(key):
-    with _CACHE_LOCK:
-        return _CACHE.get(key)
-
-
-def _cache_put(key, df) -> None:
-    with _CACHE_LOCK:
-        _CACHE[key] = (time.time(), df)
-        if len(_CACHE) > 700:
-            for k, _ in sorted(_CACHE.items(), key=lambda kv: kv[1][0])[:150]:
-                _CACHE.pop(k, None)
-
-
-def fetch(symbol: str, tf: str) -> pd.DataFrame:
-    """Candles for one symbol / timeframe (the last candle may still be forming). Cached for a short time."""
-    key = (symbol.upper().strip(), tf)
-    hit = _cache_get(key)
-    if hit is not None and time.time() - hit[0] < TTL.get(tf, 120):
-        return hit[1]
-    period, interval = FRAME_SPECS[tf]
-    df = _history(to_yf(symbol), period, interval)
-    if len(df) == 0 and hit is not None:
-        return hit[1]                      # keep the old candles rather than nothing
-    _cache_put(key, df)
-    return df
-
-
-def prefetch(symbols, tfs) -> None:
-    """Download many symbols per timeframe in ONE request; anything that fails is fetched one by one later."""
-    for tf in tfs:
-        period, interval = FRAME_SPECS[tf]
-        need = []
-        for s in symbols:
-            hit = _cache_get((s.upper().strip(), tf))
-            if hit is None or time.time() - hit[0] >= TTL.get(tf, 120):
-                need.append(s)
-        if len(need) < 4:
-            continue
-        tickers = [to_yf(s) for s in need]
-        try:
-            raw = yf.download(tickers, period=period, interval=interval, group_by="ticker", auto_adjust=False,
-                              threads=True, progress=False)
-        except Exception:
-            continue
-        if raw is None or not isinstance(raw.columns, pd.MultiIndex):
-            continue
-        top = set(raw.columns.get_level_values(0))
-        for s, t in zip(need, tickers):
-            if t in top:
-                df = E.clean_ohlcv(raw[t])
-                if len(df) >= 30:
-                    _cache_put((s.upper().strip(), tf), df)
+to_yf = FD.to_yf
+fetch = FD.fetch
+prefetch = FD.prefetch
+_history = FD._history
 
 
 @st.cache_data(ttl=180, show_spinner=False)
@@ -332,13 +268,37 @@ def load_universe(symbols: tuple):
     return data, failed
 
 
+def _secret(name: str):
+    """Streamlit secrets first, environment second (Streamlit Cloud also exposes secrets as environment variables)."""
+    val = None
+    try:
+        val = st.secrets.get(name)
+    except Exception:
+        val = None
+    val = val or os.environ.get(name)
+    return str(val).strip() if val else None
+
+
 @st.cache_resource(show_spinner=False)
 def get_services():
-    """One journal + one background scanner for the whole app (survives page refreshes)."""
-    journal = J.Journal()
+    """
+    Journal + background scanner + back-test store for the whole app (they survive page refreshes).
+    With GITHUB_TOKEN and GITHUB_REPO in the app's Secrets, everything is also saved on the `data` branch of that GitHub
+    repository - so a restart or a new deployment loses nothing. Without them it works, but only on this server's disk.
+    """
+    token, repo = _secret("GITHUB_TOKEN"), _secret("GITHUB_REPO")
+    branch = _secret("GITHUB_BRANCH") or "data"
+    remote = bt_remote = None
+    if token and repo:
+        api = _secret("GITHUB_API_URL") or "https://api.github.com"          # only changes for GitHub Enterprise / tests
+        remote = J.GithubStore(token, repo, branch=branch, path="journal.json", api=api)
+        bt_remote = J.GithubStore(token, repo, branch=branch, path="backtest.json", api=api)
+    journal = J.Journal(remote=remote)
+    bt_path = os.path.join(os.path.dirname(journal.path), "backtest.json")
+    bt_journal = J.Journal(path=bt_path, remote=bt_remote)
     scanner = J.Scanner(journal, fetch, prefetch)
     scanner.start()
-    return journal, scanner
+    return journal, scanner, bt_journal, BT.BacktestRunner(), {"token": bool(token), "repo": repo, "branch": branch}
 
 
 # --------------------------------------------------------------------------
@@ -373,18 +333,45 @@ def disclaimer_gate() -> None:
 
 
 # --------------------------------------------------------------------------
-# charts - candles + the four lines that matter, nothing else
+# charts - white background, candles + the four lines that matter, nothing else
+#   * the chart can be dragged / pinched like any chart app; that only changes what you SEE - calls are decided from the data
+#   * the round arrow button on the chart's bottom-right corner brings it back to the live candles in one touch
 # --------------------------------------------------------------------------
-def trade_chart(df: pd.DataFrame, tf: str, lines, atr: float = None):
-    """lines: [(label, price, colour, text colour, dash)]. No indicators, no zones, no volume."""
-    n = {"5m": 90, "15m": 100, "1h": 100, "1d": 90}.get(tf, 100)
-    d = df.tail(n)
+BARS_LIVE = {"5m": 80, "15m": 80, "1h": 90, "1d": 90, "1wk": 80}
+_INTRA_LOOK = [("Live", None), ("1D", 1), ("1W", 5), ("1M", 22)]
+LOOKBACKS = {"5m": _INTRA_LOOK, "15m": _INTRA_LOOK,
+             "1h": [("Live", None), ("1W", 5), ("1M", 22), ("3M", 66)],
+             "1d": [("Live", None), ("1M", 22), ("3M", 66), ("1Y", 250)],
+             "1wk": [("Live", None), ("6M", 26), ("1Y", 52), ("3Y", 156)]}
+BAR_SECONDS = {"5m": 300, "15m": 900, "1h": 3600, "1d": 86400, "1wk": 7 * 86400}
+
+
+def chart_window(d: pd.DataFrame, tf: str, look: str):
+    """First row of `d` that belongs in the view, plus a note when Yahoo gave fewer candles than the view asks for."""
+    opts = dict(LOOKBACKS.get(tf, LOOKBACKS["1d"]))
+    k = opts.get(look)
+    if k is None:
+        return max(0, len(d) - BARS_LIVE.get(tf, 90)), ""
+    if tf in ("1d", "1wk"):
+        i0 = max(0, len(d) - k)
+        return i0, ("" if len(d) >= k else f"Only {len(d)} candles are available for this view.")
+    days = pd.Index(d.index.normalize()).unique()
+    if len(days) <= k:
+        return 0, f"Yahoo only keeps about {len(days)} trading days of {tf} candles - use 1h or 1d to look further back."
+    return int(d.index.searchsorted(days[-k])), ""
+
+
+def trade_chart(df: pd.DataFrame, tf: str, lines, atr: float = None, look: str = "Live", uirev: str = "x"):
+    """lines: [(label, price, colour, text colour, dash)]. No indicators, no zones, no volume. Returns (figure, note)."""
+    d = df.tail(1800)
+    i0, note_ = chart_window(d, tf, look)
+    win = d.iloc[i0:]
     fig = go.Figure()
     fig.add_trace(go.Candlestick(
         x=d.index, open=d["Open"], high=d["High"], low=d["Low"], close=d["Close"], showlegend=False, name="Price",
         increasing=dict(line=dict(color=CHART_UP, width=1), fillcolor=CHART_UP),
         decreasing=dict(line=dict(color=CHART_DOWN, width=1), fillcolor=CHART_DOWN)))
-    ylo, yhi = float(d["Low"].min()), float(d["High"].max())
+    ylo, yhi = float(win["Low"].min()), float(win["High"].max())
     ref = lines[0][1] if lines else None
     for label, y, color, tcolor, dash in lines:
         if atr and ref is not None and abs(y - ref) > 6.0 * atr and not label.startswith(("ENTRY", "STOP", "TARGET 1")):
@@ -403,19 +390,61 @@ def trade_chart(df: pd.DataFrame, tf: str, lines, atr: float = None):
     breaks = [dict(bounds=["sat", "mon"])]
     if tf in AD.INTRADAY:
         breaks.append(dict(bounds=[15.5, 9.25], pattern="hour"))
-    fig.update_xaxes(rangebreaks=breaks, showgrid=False, color=MUTED, linecolor="rgba(232,220,196,.25)")
-    fig.update_yaxes(range=[ylo, yhi], gridcolor="rgba(232,220,196,.08)", color=MUTED, zeroline=False)
-    fig.update_layout(height=390, margin=dict(l=4, r=4, t=10, b=4), xaxis_rangeslider_visible=False, showlegend=False,
-                      dragmode=False, paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
-                      font=dict(color=SAND))
-    return fig
+    half = pd.Timedelta(seconds=BAR_SECONDS.get(tf, 86400) * 0.6)
+    x0, x1 = win.index[0] - half, win.index[-1] + half
+    fig.update_xaxes(rangebreaks=breaks, range=[x0, x1], showgrid=True, gridcolor=CHART_GRID, color=CHART_TEXT,
+                     linecolor=CHART_GRID, rangeslider_visible=False)
+    fig.update_yaxes(range=[ylo, yhi], gridcolor=CHART_GRID, color=CHART_TEXT, zeroline=False, side="left")
+    fig.update_layout(height=400, margin=dict(l=4, r=4, t=10, b=4), showlegend=False,
+                      dragmode="pan", hovermode="x", uirevision=uirev,
+                      paper_bgcolor=CHART_BG, plot_bgcolor=CHART_BG, font=dict(color=CHART_TEXT),
+                      hoverlabel=dict(bgcolor="#111827", font=dict(color="#FFFFFF", size=12)))
+    return fig, note_
 
 
 def plan_lines(entry, stop, t1, t2, side):
     return [("ENTRY", entry, PURPLE, "#FFFFFF", "solid"),
-            ("STOP-LOSS", stop, CHART_DOWN, "#2B0A10", "dash"),
-            ("TARGET 1", t1, CHART_UP, "#06281B", "dot"),
-            ("TARGET 2", t2, CHART_UP, "#06281B", "dot")]
+            ("STOP-LOSS", stop, CHART_DOWN, "#FFFFFF", "dash"),
+            ("TARGET 1", t1, CHART_UP, "#FFFFFF", "dot"),
+            ("TARGET 2", t2, CHART_UP, "#FFFFFF", "dot")]
+
+
+def show_plot(fig, key: str) -> None:
+    """st.plotly_chart with a UNIQUE key (two identical charts on one page otherwise crash with DuplicateElementId)."""
+    try:
+        st.plotly_chart(fig, key=key, theme=None, config=PLOT_CONFIG)
+    except (TypeError, ValueError):                 # very old Streamlit without key= / theme=
+        st.plotly_chart(fig, config=PLOT_CONFIG)
+
+
+def _go_live(ns: str) -> None:
+    st.session_state[f"{ns}_look"] = "Live"
+    st.session_state[f"{ns}_rev"] = st.session_state.get(f"{ns}_rev", 0) + 1
+
+
+def _keyed_container(key: str):
+    try:
+        return st.container(key=key)
+    except TypeError:
+        return st.container()
+
+
+def chart_block(ns: str, df: pd.DataFrame, tf: str, lines, atr, sym: str) -> None:
+    """One chart with its 'look back' choices and the round LIVE arrow. `ns` keeps every chart's state and keys apart."""
+    opts = [name for name, _ in LOOKBACKS.get(tf, LOOKBACKS["1d"])]
+    look_key, rev_key = f"{ns}_look", f"{ns}_rev"
+    st.session_state.setdefault(rev_key, 0)
+    if st.session_state.get(look_key) not in opts:
+        st.session_state[look_key] = "Live"
+    st.radio("Look back", opts, horizontal=True, key=look_key, label_visibility="collapsed")
+    look = st.session_state[look_key]
+    uirev = f"{ns}|{sym}|{tf}|{look}|{st.session_state[rev_key]}"      # same text = the chart keeps wherever you moved it
+    fig, wnote = trade_chart(df, tf, lines, atr, look, uirev)
+    with _keyed_container(f"cbox_{ns}"):
+        show_plot(fig, f"chart_{ns}")
+        st.button("➜", key=f"live_{ns}", help="Back to the live candles", on_click=_go_live, args=(ns,))
+    st.caption("Drag to move the chart · pinch or scroll to zoom · the round ➜ button (bottom-right) returns to live. "
+               "Moving the chart never changes a call." + (f" {wnote}" if wnote else ""))
 
 
 # --------------------------------------------------------------------------
@@ -423,7 +452,86 @@ def plan_lines(entry, stop, t1, t2, side):
 # --------------------------------------------------------------------------
 inject_css()
 disclaimer_gate()
-journal, scanner = get_services()
+journal, scanner, bt_journal, bt_runner, STORE = get_services()
+SET = journal.get_settings()                    # what was saved last time (kept on GitHub, so it survives restarts)
+
+
+def _sv(name, default):
+    v = SET.get(name, default)
+    return default if v is None else v
+
+
+def save_settings() -> None:
+    """Called when the person changes a setting: writes every setting to the journal (and so to GitHub)."""
+    ss = st.session_state
+    try:
+        get_services()[0].update_settings(
+            capital=float(ss.get("s_capital", 100000)), risk_pct=float(ss.get("s_risk", 1.0)),
+            min_score=int(ss.get("s_score", AD.MIN_SCORE)), live_mode=bool(ss.get("s_live", True)),
+            cost_pct=float(ss.get("s_cost", 0.25)), threshold=int(ss.get("s_thr", 70)),
+            scan_on=bool(ss.get("s_scan", True)), scan_tfs=list(ss.get("s_tfs") or ["15m"]),
+            scan_scope=str(ss.get("s_scope", "both")))
+    except Exception:
+        pass
+
+
+def _erase_body(kind: str) -> None:
+    target = journal if kind == "journal" else bt_journal
+    recs = target.all()
+    done = sum(1 for r in recs if r.get("state") == "CLOSED" and r.get("fill_price") is not None)
+    what = "your journal" if kind == "journal" else "the saved back-test"
+    st.markdown(f"This will **permanently erase {what}**: {len(recs)} recorded call(s), {done} finished trade(s), and their "
+                f"profit / loss history. It cannot be undone.")
+    if kind == "journal":
+        st.caption("Tip: close this box and use Settings → Download journal backup first if you may want the data later.")
+    c1, c2 = st.columns(2)
+    if c1.button("Yes, erase everything", type="primary", key=f"erase_yes_{kind}"):
+        target.clear()
+        st.session_state["flash"] = "Erased."
+        st.rerun()
+    if c2.button("No, keep it", key=f"erase_no_{kind}"):
+        st.rerun()
+
+
+def ask_erase(kind: str) -> None:
+    """Popup (modal dialog) asking 'are you sure?'. Old Streamlit without dialogs falls back to a tick-box."""
+    if hasattr(st, "dialog"):
+        st.dialog("Erase all data?")(_erase_body)(kind)
+    else:
+        st.session_state[f"erase_open_{kind}"] = True
+
+
+def storage_panel() -> None:
+    stg = journal.storage_status()
+    if stg["persistent"] and not stg["push_error"] and not stg["sync_error"]:
+        saved = f" Last saved {hm(stg['last_ok'])}." if stg.get("last_ok") else ""
+        note(f"💾 Your calls, watchlist and settings are saved permanently on {stg['where']} - a restart or a new deployment "
+             f"will not erase them.{saved}", "good")
+    elif stg["persistent"]:
+        note(f"⚠️ GitHub saving has a problem: {stg['push_error'] or stg['sync_error']} Everything is still kept on this server "
+             "and will be sent again when it works.", "warn")
+    else:
+        note("⚠️ Data is NOT permanent yet: it lives only on this free server and is lost when the app restarts. "
+             "Do the 2-minute setup below to save it on your own GitHub.", "warn")
+        with st.expander("How to make the data permanent (from your phone)", expanded=False):
+            st.markdown(
+                "1. GitHub app/website → **Settings → Developer settings → Personal access tokens → Fine-grained tokens → "
+                "Generate new token**. Repository access: *Only select repositories* → your Market Lens repo. Permissions → "
+                "**Contents: Read and write**. Copy the token.\n"
+                "2. Streamlit Cloud → your app → **⋮ → Settings → Secrets** and paste:\n"
+                "```\nGITHUB_TOKEN = \"paste-the-token\"\nGITHUB_REPO = \"your-username/your-repo\"\n```\n"
+                "3. Save, then **Reboot app**. Calls are then written to a separate branch called `data` in that repository.")
+    hb = journal.job_heartbeat
+    if journal.job_alive():
+        st.caption(f"⏱ Background job (GitHub Actions) last ran at {hm(hb)} - calls are found even when this page is closed.")
+    elif hb:
+        st.caption(f"⏱ Background job last ran {hm(hb)} on {J._ts(hb):%d %b}. It runs every 10 minutes on market days; "
+                   "GitHub can delay it.")
+    else:
+        st.caption("⏱ Background job has not run yet - see the Guide tab → 'Keep it running when the page is closed'.")
+    if STORE.get("token") and not STORE.get("repo"):
+        st.caption("GITHUB_TOKEN is set but GITHUB_REPO is missing in Secrets.")
+
 
 md('<div class="ml-brand"><svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="#8B5CF6" stroke-width="2.4" '
    'stroke-linecap="round"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5 21 21"/>'
@@ -431,24 +539,36 @@ md('<div class="ml-brand"><svg width="34" height="34" viewBox="0 0 24 24" fill="
    '<span class="ml-name">Market <b>Lens</b></span></div>'
    '<div class="ml-tag">See the trade, not the chart.</div>')
 
+_flash = st.session_state.pop("flash", None)
+if _flash:
+    st.success(_flash)
+
 with st.expander("⚙️ Settings", expanded=False):
+    storage_panel()
     c1, c2 = st.columns(2)
-    capital = c1.number_input("Capital (₹)", min_value=1000, value=100000, step=5000)
-    risk_pct = c2.number_input("Risk per trade (% of capital)", min_value=0.1, max_value=5.0, value=1.0, step=0.1)
+    capital = c1.number_input("Capital (₹)", min_value=1000, value=int(_sv("capital", 100000)), step=5000, key="s_capital",
+                              on_change=save_settings)
+    risk_pct = c2.number_input("Risk per trade (% of capital)", min_value=0.1, max_value=5.0,
+                               value=float(_sv("risk_pct", 1.0)), step=0.1, key="s_risk", on_change=save_settings)
     c3, c4 = st.columns(2)
-    min_score = c3.slider("Minimum confidence score for a call", min_value=60, max_value=85, value=int(AD.MIN_SCORE), step=1)
-    live_mode = c4.checkbox("Live mode (refresh every 60 s)", value=True)
-    c5, c6 = st.columns(2)
-    cost_pct = c5.number_input("Assumed round-trip cost (%) - BTST only", min_value=0.0, max_value=2.0, value=0.25, step=0.05)
-    threshold = c6.slider("BTST score threshold", min_value=50, max_value=90, value=70, step=5)
-    scan_on = st.checkbox("Auto-scanner ON (finds calls in the background while the app is awake)", value=True)
-    scan_tfs = st.multiselect("Scanner timeframes", TF_CHOICES, default=["15m"])
-    universe_txt = st.text_area("Watch-list (comma-separated NSE symbols)", value=", ".join(NIFTY50), height=110)
-    st.caption("More timeframes / symbols = more Yahoo requests. Start with 15m on the Nifty 50.")
+    min_score = c3.slider("Minimum confidence score for a call", min_value=60, max_value=85,
+                          value=min(85, max(60, int(_sv("min_score", AD.MIN_SCORE)))), step=1, key="s_score", on_change=save_settings)
+    cost_pct = c4.number_input("Assumed round-trip cost (%) - BTST only", min_value=0.0, max_value=2.0,
+                               value=float(_sv("cost_pct", 0.25)), step=0.05, key="s_cost", on_change=save_settings)
+    threshold = st.slider("BTST score threshold", min_value=50, max_value=90, value=min(90, max(50, int(_sv("threshold", 70)))),
+                          step=5, key="s_thr", on_change=save_settings)
+    scan_on = st.checkbox("Auto-scanner ON (finds and records calls by itself)", value=bool(_sv("scan_on", True)), key="s_scan",
+                          on_change=save_settings)
+    scan_tfs = st.multiselect("Scanner timeframes", TF_CHOICES, default=[t for t in _sv("scan_tfs", ["15m"]) if t in TF_CHOICES] or ["15m"],
+                              key="s_tfs", on_change=save_settings)
+    _scopes = list(FD.SCAN_SCOPES)
+    scan_scope = st.selectbox("What the scanner watches", _scopes, index=_scopes.index(_sv("scan_scope", "both")) if _sv("scan_scope", "both") in _scopes else 0,
+                              format_func=lambda k: FD.SCAN_SCOPES[k], key="s_scope", on_change=save_settings)
+    st.caption("More timeframes / symbols = more Yahoo requests. 15m on the Nifty 50 is a good start. "
+               "The background job on GitHub uses these same settings.")
     st.markdown("**Journal backup**")
-    st.caption("Calls are saved on the server. If the free app restarts they can be lost - download a backup now and then.")
     st.download_button("⬇️ Download journal backup", data=journal.export_text(), file_name="market_lens_journal.json",
-                       mime="application/json")
+                       mime="application/json", key="dl_backup")
     up = st.file_uploader("Restore from a backup file", type=["json"], key="restore_file")
     if up is not None and st.button("Restore calls from this file", key="restore_btn"):
         try:
@@ -456,18 +576,18 @@ with st.expander("⚙️ Settings", expanded=False):
             st.success(f"Restored {added} call(s).")
         except Exception as exc:
             st.error(f"That file could not be read: {exc}")
-    wipe = st.checkbox("I want to erase the whole journal", key="wipe_chk")
-    if wipe and st.button("Erase journal now", key="wipe_btn"):
-        journal.clear()
-        st.success("Journal erased.")
+    if st.button("🗑️ Erase journal…", key="wipe_btn"):
+        ask_erase("journal")
+    if st.session_state.get("erase_open_journal"):          # only for very old Streamlit (no popup support)
+        if st.checkbox("Yes, erase everything", key="wipe_chk") and st.button("Erase now", key="wipe_now"):
+            journal.clear()
+            st.session_state["erase_open_journal"] = False
+            st.rerun()
     if journal.load_error:
         st.caption(journal.load_error)
 
-universe = []
-for _s in universe_txt.replace("\n", ",").split(","):
-    _s = _s.strip().upper()
-    if _s and _s not in universe:
-        universe.append(_s)
+wl_list = journal.get_watchlist() or []
+universe = FD.scan_universe(scan_scope, wl_list)
 scanner.configure(enabled=bool(scan_on), symbols=universe, tfs=[t for t in (scan_tfs or ["15m"])],
                   capital=float(capital), risk_pct=float(risk_pct), min_score=float(min_score))
 scanner.start()
@@ -475,10 +595,70 @@ scanner.start()
 _now0 = J.ist_now()
 _open = AD.session_open(_now0)
 _sc = scanner.status
+_by_job = journal.job_alive()
+_stg0 = journal.storage_status()
 md(f'<div class="ml-status"><span class="ml-dot {"on" if _open else ""}"></span><b>{"Market OPEN" if _open else "Market CLOSED"}</b>'
-   f' · IST {esc(f"{_now0:%a %d %b %H:%M}")} · Auto-scan <b>{"running" if (scanner.alive() and scan_on) else "off"}</b>'
-   + (f' (last {esc(hm(_sc["last_scan"]))})' if _sc.get("last_scan") is not None else "")
+   f' · IST {esc(f"{_now0:%a %d %b %H:%M}")} · Auto-scan <b>{"by background job" if (_by_job and scan_on) else "running" if (scanner.alive() and scan_on) else "off"}</b>'
+   + (f' (last {esc(hm(_sc["last_scan"]))})' if (_sc.get("last_scan") is not None and not _by_job) else "")
+   + (' · <b>💾 saved</b>' if (_stg0["persistent"] and not _stg0["push_error"]) else ' · <b>⚠️ not permanent</b>')
    + " · Yahoo data can lag ~15 min</div>")
+live_mode = st.checkbox("🔴 Live refresh every 60 s (Trade tab)", value=bool(_sv("live_mode", True)), key="s_live", on_change=save_settings)
+
+
+def symbol_options() -> list:
+    base = ["NIFTY 50", "BANK NIFTY"] + [s for s in wl_list if s not in ("NIFTY 50", "BANK NIFTY")]
+    return base + [s for s in FD.NIFTY50 if s not in base]
+
+
+# ---- numbers every trader asks for: win rate, profit factor, expectancy, max drawdown -----------------------------
+def equity_chart(perf: dict, ns: str) -> None:
+    ys = perf["curve"]
+    if len(ys) < 2:
+        return
+    fig = go.Figure(go.Scatter(x=list(range(1, len(ys) + 1)), y=ys, mode="lines", line=dict(color=PURPLE, width=2.4),
+                               fill="tozeroy", fillcolor="rgba(139,92,246,.12)",
+                               hovertemplate="after trade %{x}: ₹%{y:,.0f}<extra></extra>"))
+    fig.add_hline(y=0, line=dict(color="#9CA3AF", width=1))
+    fig.update_layout(height=230, margin=dict(l=4, r=4, t=8, b=24), showlegend=False, dragmode=False,
+                      paper_bgcolor=CHART_BG, plot_bgcolor=CHART_BG, font=dict(color=CHART_TEXT),
+                      xaxis=dict(title="trade number", gridcolor=CHART_GRID, color=CHART_TEXT),
+                      yaxis=dict(gridcolor=CHART_GRID, color=CHART_TEXT, tickprefix="₹"))
+    show_plot(fig, f"equity_{ns}")
+
+
+def performance_view(recs: list, ns: str, with_curve: bool = True) -> dict:
+    """Win rate, profit factor, expectancy and max drawdown for the finished trades in `recs`."""
+    p = J.performance(recs, float(capital))
+    if p["trades"] == 0:
+        note("No finished trades yet, so there is nothing to measure. These numbers appear after the first trade closes.")
+        return p
+    pf = p["profit_factor"]
+    pf_txt = "no loss yet" if (pf is not None and math.isinf(pf)) else (f"{pf:.2f}" if pf is not None else "–")
+    pf_tone = "win" if (pf is not None and pf > 1.0) else "loss" if (pf is not None and pf < 1.0) else ""
+    ex, exr = p["expectancy"], p["expectancy_r"]
+    dd_sub = f"{p['max_dd_pct']:.1f}% of capital" if p.get("max_dd_pct") is not None else "biggest fall from a peak"
+    tiles([("Win rate", f"{p['win_rate']:.0f}%", f"{p['wins']} won · {p['losses']} lost · {p['flats']} flat of {p['trades']}"),
+           ("Profit factor", pf_txt, p["pf_note"] or "money won ÷ money lost", pf_tone),
+           ("Expectancy", money(ex), (f"{exr:+.2f}R per trade" if exr is not None else "per trade"),
+            "win" if (ex or 0) > 0 else "loss" if (ex or 0) < 0 else ""),
+           ("Max drawdown", f"-₹{p['max_dd']:,.0f}" if p["max_dd"] else "₹0", dd_sub, "loss" if p["max_dd"] else ""),
+           ("Net profit / loss", money(p["net"]), f"{p['trades']} trades", "win" if p["net"] > 0 else "loss" if p["net"] < 0 else ""),
+           ("Average win / loss", f"{money(p['avg_win'])} / {money(p['avg_loss'])}" if (p["avg_win"] is not None and p["avg_loss"] is not None) else "–",
+            (f"win is {p['payoff']:.2f}x the loss" if p["payoff"] else "")),
+           ("Worst losing streak", f"{p['max_losing_streak']}", "trades lost in a row")])
+    if p["trades"] < 30:
+        note(f"Only {p['trades']} finished trade(s) so far. Win rate and profit factor are NOT reliable below about 30 trades - "
+             "treat them as a first look, not a verdict.")
+    if with_curve:
+        equity_chart(p, ns)
+    with st.expander("What do these numbers mean?"):
+        st.markdown(
+            "- **Win rate** = winning trades ÷ finished trades. A high win rate alone proves nothing - small wins and big losses can still lose money.\n"
+            "- **Profit factor** = total money won ÷ total money lost. Above 1 = profitable overall; 1.5+ is decent; below 1 = losing.\n"
+            "- **Expectancy** = average profit or loss per trade (also in R, where 1R = the money risked on that trade). Positive = the rules paid on average.\n"
+            "- **Max drawdown** = the biggest fall from a profit peak to the next low. It tells you how much pain to expect.\n"
+            "Brokerage, taxes and slippage are not deducted.")
+    return p
 
 
 # --------------------------------------------------------------------------
@@ -659,10 +839,14 @@ def build_view(sym: str, tf: str, now: pd.Timestamp) -> dict:
 
 def render_instrument(now: pd.Timestamp) -> None:
     c1, c2 = st.columns([2, 2])
-    choice = c1.selectbox("Symbol", ["NIFTY 50", "BANK NIFTY"] + universe, index=0, key="t_sym")
+    choice = c1.selectbox("Symbol", symbol_options(), index=0, key="t_sym")
     custom = c2.text_input("…or type any NSE symbol", value="", placeholder="e.g. DMART", key="t_custom")
-    tf = st.radio("Timeframe", TF_CHOICES, index=1, horizontal=True, key="t_tf")
+    tf = st.radio("Timeframe", TF_CHOICES, index=DEFAULT_TF_INDEX, horizontal=True, key="t_tf")
     sym = (custom.strip().upper() or choice)
+    in_wl = sym in wl_list
+    if st.button("★ In your watchlist - tap to remove" if in_wl else "☆ Add to watchlist", key="t_wl"):
+        journal.set_watchlist([s for s in wl_list if s != sym] if in_wl else wl_list + [sym])
+        st.rerun()
     with st.spinner(f"Reading {sym}…"):
         v = build_view(sym, tf, now)
     rec, res = v["rec"], v["res"]
@@ -695,7 +879,7 @@ def render_instrument(now: pd.Timestamp) -> None:
         if nxt is not None and res["action"] in ("WAIT", "NO_TRADE", "AVOID"):
             st.caption(f"Next check: {hm(nxt)} - when the next {tf} candle closes. Decisions use closed candles only, so this "
                        "does not flicker.")
-    st.plotly_chart(trade_chart(raw, show_tf, lines, atr), config=PLOT_CONFIG)
+    chart_block("trade", raw, show_tf, lines, atr, sym)
     if rec is not None:
         st.caption("Purple = entry · red = stop-loss · green = targets. Nothing else is drawn on purpose.")
         fno_block(rec, sym)
@@ -756,7 +940,10 @@ def render_box(now: pd.Timestamp) -> None:
             out = scanner.scan_once()
         st.caption(f"Scanned {out['scanned']} · new calls {len(out['issued'])}" + (f" · {out['errors'][0]}" if out["errors"] else ""))
     b2.caption(f"Auto-scan: {', '.join(scanner.cfg['tfs'])} on {len(scanner.cfg['symbols'])} symbols"
+               + (" · by the background job" if journal.job_alive() else "")
                + (" · market closed" if not AD.session_open(now) else ""))
+    with st.expander("📈 Overall performance - all days", expanded=True):
+        performance_view([r for r in recs if r.get("source", "live") == "live"], "live")
     rows = [r for r in recs if J.issued_date(r) == sel]
     box = st.container(height=620)
     with box:
@@ -781,9 +968,9 @@ def render_trade() -> None:
 # --------------------------------------------------------------------------
 def render_analyze():
     c1, c2, c3 = st.columns([2, 2, 1])
-    choice = c1.selectbox("Symbol", ["NIFTY 50", "BANK NIFTY"] + universe, index=0, key="a_sym")
+    choice = c1.selectbox("Symbol", symbol_options(), index=0, key="a_sym")
     custom = c2.text_input("…or type any NSE symbol", value="", placeholder="e.g. DMART", key="a_custom")
-    primary = c3.selectbox("Timeframe", TF_CHOICES + ["1wk"], index=3, key="a_tf")
+    primary = c3.selectbox("Timeframe", TF_CHOICES + ["1wk"], index=DEFAULT_TF_INDEX, key="a_tf")
     sym = custom.strip().upper() or choice
     with st.spinner(f"Loading {sym}…"):
         frames = {k: fetch(sym, k) for k in {primary, "15m", "1h", "1d", "1wk"}}
@@ -809,8 +996,7 @@ def render_analyze():
            ("Phase", res["phase"]["phase"].split(" (")[0], res["phase"]["sub"]),
            ("Volatility", res["volatility"]["regime"], f"ATR {inr(res['volatility']['atr_pct'])}% of price"),
            ("Timeframe alignment", f"{mtf['alignment_pct']:.0f}%" if E.isnum(mtf["alignment_pct"]) else "n/a", mtf["label"])])
-    live_df = frames[primary]
-    st.plotly_chart(trade_chart(live_df, primary if primary in ("5m", "15m", "1h", "1d") else "1d", []), config=PLOT_CONFIG)
+    chart_block("analyze", frames[primary], primary, [], None, sym)
     st.subheader("Why this verdict")
     conf = res["confidence"]
     st.write(f"**Agreeing:** {', '.join(conf['agree']) or 'none'}")
@@ -854,12 +1040,8 @@ def render_analyze():
 # --------------------------------------------------------------------------
 # tab 3 - BTST scanner
 # --------------------------------------------------------------------------
-def plot_btst_chart(df: pd.DataFrame, snap: dict):
-    d = df.tail(70)
-    lines = [("ENTRY", snap["price"], PURPLE, "#FFFFFF", "solid"),
-             ("STOP-LOSS", snap["stop"], CHART_DOWN, "#2B0A10", "dash"),
-             ("TARGET 1", snap["t1"], CHART_UP, "#06281B", "dot"), ("TARGET 2", snap["t2"], CHART_UP, "#06281B", "dot")]
-    return trade_chart(d, "1d", lines, None)
+def btst_lines(snap: dict):
+    return plan_lines(snap["price"], snap["stop"], snap["t1"], snap["t2"], "long")
 
 
 def render_btst():
@@ -921,7 +1103,7 @@ def render_btst():
     table["Next R"] = next_r
     table["Room (ATR)"] = room
 
-    show_all = st.checkbox("Show all stocks (not only score ≥ threshold)", value=False)
+    show_all = st.checkbox("Show all stocks (not only score ≥ threshold)", value=False, key="btst_all")
     view = table if show_all else table[table["Score"] >= threshold]
     st.subheader(f"Candidates (score ≥ {threshold})" if not show_all else "All stocks")
     if len(view) == 0:
@@ -951,7 +1133,12 @@ def render_btst():
     html_table(pd.DataFrame({"Factor": list(E.BTST_WEIGHTS.keys()),
                              "Points": [snap["components"].get(k, 0.0) for k in E.BTST_WEIGHTS],
                              "Max": list(E.BTST_WEIGHTS.values())}))
-    st.plotly_chart(plot_btst_chart(scan["data"][pick], snap), config=PLOT_CONFIG)
+    bt_tf = st.radio("Chart timeframe", TF_CHOICES, index=DEFAULT_TF_INDEX, horizontal=True, key="btst_tf")
+    cdf = scan["data"][pick] if bt_tf == "1d" else fetch(pick, bt_tf)
+    if cdf is None or len(cdf) < 10:
+        cdf, bt_tf = scan["data"][pick], "1d"
+        st.caption("No intraday candles came back for this stock, so the daily chart is shown.")
+    chart_block("btst", cdf, bt_tf, btst_lines(snap), None, pick)
     if bt["n"]:
         st.write(f"**Back-test on {pick}** (score ≥ {threshold}, buy close → sell next open): "
                  f"{bt['n']} signals · win rate {bt['win_rate']:.0f}% (after costs {bt['win_rate_net']:.0f}%) · "
@@ -964,20 +1151,302 @@ def render_btst():
 
 
 # --------------------------------------------------------------------------
-# tab 4 - guide
+# tab 4 - Market (Nifty, Bank Nifty and the sectors)
+# --------------------------------------------------------------------------
+@st.cache_data(ttl=300, show_spinner=False)
+def load_market():
+    return FD.performance_table(FD.MARKET_INDICES), FD.performance_table(FD.SECTOR_INDICES), datetime.now(IST)
+
+
+def _num(v):
+    try:
+        v = float(v)
+        return v if math.isfinite(v) else None
+    except Exception:
+        return None
+
+
+def pct_html(v) -> str:
+    v = _num(v)
+    if v is None:
+        return '<span class="ml-flat">–</span>'
+    cls = "ml-pos" if v > 0.005 else "ml-neg" if v < -0.005 else "ml-flat"
+    return f'<span class="{cls}">{v:+.2f}%</span>'
+
+
+def perf_rows_html(df: pd.DataFrame, cols=("Day %", "1W %", "1M %", "3M %")) -> None:
+    head = "<th>Name</th><th>Price</th>" + "".join(f"<th>{esc(c.replace(' %', ''))}</th>" for c in cols)
+    rows = []
+    for _, r in df.iterrows():
+        price = _num(r["Price"])
+        rows.append(f"<tr><td>{esc(r['Name'])}</td><td>{esc(inr(price)) if price is not None else 'no data'}</td>"
+                    + "".join(f"<td>{pct_html(r[c])}</td>" for c in cols) + "</tr>")
+    md(f'<div class="ml-scroll"><table class="ml-table"><thead><tr>{head}</tr></thead><tbody>{"".join(rows)}</tbody></table></div>')
+
+
+def bars_html(df: pd.DataFrame, col: str) -> None:
+    vals = [(r["Name"], _num(r[col])) for _, r in df.iterrows()]
+    vals = [(n, v) for n, v in vals if v is not None]
+    if not vals:
+        return
+    top = max(abs(v) for _, v in vals) or 1.0
+    rows = []
+    for n, v in sorted(vals, key=lambda x: x[1], reverse=True):
+        rows.append(f'<div class="ml-bar-row"><div>{esc(n)}</div><div class="ml-bar-track"><div class="ml-bar {"pos" if v >= 0 else "neg"}" '
+                    f'style="width:{max(3.0, abs(v) / top * 100):.0f}%"></div></div><div class="ml-bar-val">{pct_html(v)}</div></div>')
+    md('<div class="ml-bars">' + "".join(rows) + "</div>")
+
+
+def render_market() -> None:
+    c1, c2 = st.columns([1, 3])
+    if c1.button("🔄 Refresh", key="mk_refresh"):
+        load_market.clear()
+    with st.spinner("Reading the indices from Yahoo…"):
+        idx, sec, at = load_market()
+    if idx["Price"].isna().all() and sec["Price"].isna().all():
+        load_market.clear()
+        note("Yahoo did not return any index data right now (it may be busy or rate-limiting). Tap Refresh in a minute.", "warn")
+        return
+    c2.caption(f"As of {at:%H:%M} IST · index data from Yahoo can lag ~15 minutes · refreshed every 5 minutes")
+    items = []
+    for _, r in idx.iterrows():
+        price, day = _num(r["Price"]), _num(r["Day %"])
+        if price is None:
+            items.append((r["Name"], "n/a", "no data from Yahoo", ""))
+            continue
+        vix = "VIX" in r["Name"]
+        tone = "" if day is None else ("loss" if (day > 0) == vix else "win") if abs(day) > 0.005 else ""
+        items.append((r["Name"], inr(price), "" if day is None else f"{day:+.2f}% today", tone))
+    tiles(items)
+    day = [v for v in (_num(x) for x in sec["Day %"]) if v is not None]
+    if day:
+        ups = sum(1 for v in day if v > 0)
+        best = sec.loc[sec["Day %"].astype(float).idxmax(), "Name"] if len(day) else "-"
+        worst = sec.loc[sec["Day %"].astype(float).idxmin(), "Name"] if len(day) else "-"
+        note(f"{ups} of {len(day)} sectors are up today. Strongest: {best}. Weakest: {worst}. "
+             "Sectors moving together with Nifty is a healthy trend; a lone sector moving is a rotation - be careful.", "accent")
+    st.markdown("#### Sector performance")
+    per = st.radio("Show", ["Today", "1 week", "1 month", "3 months"], horizontal=True, key="mk_period")
+    col = {"Today": "Day %", "1 week": "1W %", "1 month": "1M %", "3 months": "3M %"}[per]
+    bars_html(sec, col)
+    with st.expander("Full table - indices and sectors", expanded=False):
+        perf_rows_html(idx)
+        st.write("")
+        perf_rows_html(sec.sort_values("Day %", ascending=False, na_position="last"))
+    miss = [n for n, p in zip(sec["Name"], sec["Price"]) if _num(p) is None]
+    if miss:
+        st.caption("No data from Yahoo right now for: " + ", ".join(miss) + " (Yahoo sometimes drops an index).")
+    st.caption("Day = vs the previous close · 1W = 5 trading days · 1M = 21 · 3M = 63. These are only a map of the market - "
+               "they do not create calls by themselves.")
+
+
+# --------------------------------------------------------------------------
+# tab 5 - Watchlist
+# --------------------------------------------------------------------------
+def render_watchlist() -> None:
+    md('<div class="ml-h">⭐ Your watchlist</div>')
+    wl = journal.get_watchlist() or []
+    st.caption(f"The scanner currently watches {len(universe)} symbols (Settings → What the scanner watches). "
+               "Symbols you add here are scanned in the background too, and they appear first in the Trade and Analyze lists.")
+    with st.form("wl_form", clear_on_submit=True):
+        raw_in = st.text_input("Add NSE symbol(s)", placeholder="e.g. DMART, PIDILITIND (comma separated)", key="wl_new")
+        add = st.form_submit_button("Add to watchlist")
+    if add and raw_in.strip():
+        good, bad = [], []
+        for s in raw_in.replace("\n", ",").split(","):
+            s = s.strip().upper()
+            if not s or s in wl or s in good:
+                continue
+            try:
+                ok = len(fetch(s, "1d")) >= 30
+            except Exception:
+                ok = False
+            (good if ok else bad).append(s)
+        if good:
+            journal.set_watchlist(wl + good)
+            st.success("Added: " + ", ".join(good))
+        if bad:
+            st.error("No Yahoo data for: " + ", ".join(bad) + " - check the NSE code (for example RELIANCE).")
+        if good:
+            st.rerun()
+    b1, b2 = st.columns(2)
+    if b1.button("➕ Add all Nifty 50", key="wl_n50"):
+        journal.set_watchlist(wl + [s for s in FD.NIFTY50 if s not in wl])
+        st.rerun()
+    if b2.button("Clear watchlist", key="wl_clear", disabled=not wl):
+        journal.set_watchlist([])
+        st.rerun()
+    if not wl:
+        note("Your watchlist is empty. Add symbols above, or tap ☆ Add to watchlist on the Trade tab.")
+        return
+    with st.spinner("Reading prices…"):
+        try:
+            prefetch(wl, ["1d"])
+        except Exception:
+            pass
+        rows = []
+        for s in wl:
+            try:
+                df = fetch(s, "1d")
+            except Exception:
+                df = None
+            price = day = wk = None
+            if df is not None and len(df) > 6:
+                c = df["Close"].astype(float)
+                price = float(c.iloc[-1])
+                day = (c.iloc[-1] / c.iloc[-2] - 1.0) * 100.0
+                wk = (c.iloc[-1] / c.iloc[-6] - 1.0) * 100.0
+            rec = journal.open_for(s)
+            status = "–"
+            if rec is not None:
+                dsc = J.describe(rec, J.ist_now())
+                status = f"{'▲ BUY' if rec['side'] == 'long' else '▼ SELL'} {rec['tf']} · {dsc['badge']}"
+            rows.append((s, price, day, wk, status))
+    head = "<th>Symbol</th><th>Price</th><th>Today</th><th>1 week</th><th>Call</th>"
+    body = "".join(f"<tr><td><b>{esc(s)}</b></td><td>{esc(inr(p)) if p is not None else 'no data'}</td><td>{pct_html(d)}</td>"
+                   f"<td>{pct_html(w)}</td><td>{esc(stt)}</td></tr>" for s, p, d, w, stt in rows)
+    md(f'<div class="ml-scroll"><table class="ml-table"><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table></div>')
+    gone = st.multiselect("Remove from watchlist", wl, key="wl_remove")
+    if st.button("Remove selected", key="wl_rm", disabled=not gone):
+        journal.set_watchlist([s for s in wl if s not in gone])
+        st.rerun()
+    st.caption("A call appears in the Suggestion Box only when every check passes - a symbol with no call just means 'nothing to do'.")
+
+
+# --------------------------------------------------------------------------
+# tab 6 - Back-test (what would these rules have done over the last months?)
+# --------------------------------------------------------------------------
+BT_DEFAULT = ["RELIANCE", "HDFCBANK", "ICICIBANK", "INFY", "TCS", "SBIN", "ITC", "LT", "AXISBANK", "BHARTIARTL"]
+
+
+def _bt_done(res: dict) -> None:
+    bt_journal.replace_all(res["records"])
+    bt_journal.update_settings(last_run={
+        "finished": J.ist_now(), "params": res["params"], "evaluated": res["evaluated"], "steps": res["steps"],
+        "days": res["days"], "elapsed_s": res["elapsed_s"], "errors": res["errors"][:5], "coverage": res["coverage"],
+        "stopped": res["stopped"], "missing": res.get("missing", [])})
+
+
+def group_table(recs: list, key: str, label: str) -> pd.DataFrame:
+    groups: dict = {}
+    for r in recs:
+        groups.setdefault(r.get(key, "?"), []).append(r)
+    rows = []
+    for g, rs in groups.items():
+        p = J.performance(rs, float(capital))
+        if p["trades"] == 0:
+            continue
+        pf = p["profit_factor"]
+        rows.append({label: g, "Trades": p["trades"], "Win rate": f"{p['win_rate']:.0f}%",
+                     "Profit factor": "no loss" if (pf is not None and math.isinf(pf)) else (f"{pf:.2f}" if pf is not None else "–"),
+                     "Expectancy": money(p["expectancy"]), "Net P&L": money(p["net"]), "_n": p["net"]})
+    rows.sort(key=lambda d: d["_n"], reverse=True)
+    for d in rows:
+        d.pop("_n")
+    return pd.DataFrame(rows)
+
+
+def render_backtest() -> None:
+    md('<div class="ml-h">🧪 Back-test</div>')
+    st.caption("Replays the SAME rules the live scanner uses over past candles, one step at a time, using only candles that had "
+               "already closed at each moment (no peeking ahead). Calls and results are saved here separately from your live journal.")
+    running = bt_runner.running()
+    stat = dict(bt_runner.status)
+    with st.expander("⚙️ What to test", expanded=not running and not bt_journal.all()):
+        opts = list(dict.fromkeys(BT_DEFAULT + wl_list + FD.NIFTY50))
+        default = [s for s in (wl_list[:10] if wl_list else BT_DEFAULT) if s in opts]
+        syms = st.multiselect("Stocks", opts, default=default, key="bt_syms", disabled=running)
+        tfs = st.multiselect("Timeframes", ["1d", "1h", "15m", "5m"], default=["1h", "1d"], key="bt_tfs", disabled=running)
+        months = st.select_slider("How far back (months)", [1, 2, 3, 6], value=6, key="bt_months", disabled=running)
+        st.caption("Yahoo's free data: 1d goes back years, 1h about 2 years, but **15m and 5m only about 60 days**. So a 6-month "
+                   "test is complete for 1h and 1d; for 15m / 5m it covers only the last ~2 months. "
+                   "Time: about 1-2 minutes per stock for 1h + 1d (more with 15m / 5m). Keep the page open while it runs.")
+    c1, c2 = st.columns(2)
+    if c1.button("▶ Run back-test", type="primary", key="bt_run", disabled=running or not syms or not tfs):
+        params = {"symbols": list(syms), "tfs": list(tfs), "months": int(months), "capital": float(capital),
+                  "risk_pct": float(risk_pct), "min_score": float(min_score)}
+        if bt_runner.start(FD.history_many, params, _bt_done):
+            st.session_state["bt_was_running"] = True
+            st.rerun()
+    if c2.button("■ Stop", key="bt_stop", disabled=not running):
+        bt_runner.stop()
+    if running:
+        tot = stat.get("total") or 0
+        st.progress(min(1.0, (stat.get("done", 0) / tot)) if tot else 0.02)
+        st.caption(f"{stat.get('message', '')}" + (f" ({stat.get('done', 0)}/{tot} steps)" if tot else ""))
+    elif st.session_state.pop("bt_was_running", False):
+        st.rerun()                                    # finished: redraw the page with the results (and stop the 3-second refresh)
+    if stat.get("state") == "error":
+        note(f"The back-test failed: {stat.get('error')}", "warn")
+    recs = bt_journal.all()
+    last = bt_journal.get_settings().get("last_run") or {}
+    if not recs and not running:
+        note("No back-test saved yet. Choose stocks and tap Run back-test.")
+        return
+    if last:
+        pr = last.get("params", {})
+        st.caption(f"Last run: {J._ts(last.get('finished')):%d %b %Y %H:%M} · {pr.get('start')} → {pr.get('end')} · "
+                   f"{len(pr.get('symbols', []))} stocks · {', '.join(pr.get('tfs', []))} · {last.get('steps', 0):,} steps · "
+                   f"took {last.get('elapsed_s', 0):.0f}s" + (" · stopped early" if last.get("stopped") else ""))
+        cov = last.get("coverage") or {}
+        if cov:
+            st.caption("Candles actually available: " + "; ".join(f"{k}: {v['from']} → {v['to']}" for k, v in cov.items()))
+        if last.get("missing"):
+            st.caption("No Yahoo data for: " + ", ".join(last["missing"]))
+    if not recs:
+        return
+    performance_view(recs, "bt")
+    t1, t2 = group_table(recs, "tf", "Timeframe"), group_table(recs, "symbol", "Stock")
+    if len(t1):
+        st.markdown("**By timeframe**")
+        html_table(t1)
+    if len(t2):
+        st.markdown("**By stock**")
+        html_table(t2)
+    closed = [r for r in recs if r.get("state") == "CLOSED" and r.get("fill_price") is not None]
+    closed.sort(key=lambda r: r.get("issued_at") or "", reverse=True)
+    if closed:
+        with st.expander(f"All {len(closed)} finished trades (latest first)", expanded=False):
+            html_table(pd.DataFrame([{"Date": f"{J._ts(r['issued_at']):%d %b %H:%M}", "Stock": r["symbol"], "TF": r["tf"],
+                                      "Side": "BUY" if r["side"] == "long" else "SELL", "Entry": r["entry"], "Stop": r["stop"],
+                                      "Exit": r.get("exit_price"), "Result": (r.get("result") or "").title(),
+                                      "P&L": money(r.get("pnl_amount")),
+                                      "R": f"{r['r_multiple']:+.2f}" if r.get("r_multiple") is not None else "–"} for r in closed]), max_rows=200)
+            csv = pd.DataFrame([{"date": r["issued_at"], "symbol": r["symbol"], "tf": r["tf"], "side": r["side"], "entry": r["entry"],
+                                 "stop": r["stop"], "t1": r["t1"], "t2": r["t2"], "exit": r.get("exit_price"),
+                                 "result": r.get("result"), "pnl": r.get("pnl_amount"), "r": r.get("r_multiple")}
+                                for r in closed]).to_csv(index=False)
+            st.download_button("⬇️ Download trades (CSV)", data=csv, file_name="market_lens_backtest.csv", mime="text/csv", key="bt_csv")
+    note("How far to trust this: it is the rules run on Yahoo's free candles. No brokerage, taxes or slippage; today's Nifty 50 list "
+         "is used for the past (stocks that fell out are missing - this flatters results); entries assume you got the suggested "
+         "price. A good back-test does not promise future profit, and fewer than ~30 trades proves little. Use it to compare "
+         "settings and to see how bad a bad patch can get (max drawdown).", "accent")
+    if st.button("🗑️ Clear saved back-test…", key="bt_wipe"):
+        ask_erase("backtest")
+
+
+# --------------------------------------------------------------------------
+# tab 7 - guide
 # --------------------------------------------------------------------------
 def render_guide():
     st.markdown(
         """
 **How Market Lens works**
-1. Open the **Trade** tab, pick a symbol and a timeframe (5m / 15m / 1h for intraday, 1d for swing).
+1. Open the **Trade** tab, pick a symbol and a timeframe (5m / 15m / 1h for intraday, 1d for swing). 15m is the default everywhere.
 2. The big banner says **BUY SIDE** or **SELL SIDE** and *when*: **ENTER NOW**, **PLACE A LIMIT ORDER**, **WAIT**,
    **NO TRADE**, or **Please avoid trading, Market is unpredictable** (sideways market).
 3. The plan shows **Entry, Stop-loss, Target 1, Target 2, Quantity and Max loss**. The chart draws only those four lines.
 4. Once a call is issued its levels are **locked** - they never move. It stays until the stop-loss or targets are hit, it
    expires, or you drop it.
 5. Every call is written into the **Suggestion Box** with the time it came, and later updated with what happened.
-   Pick a date above the box to see that day's suggestions, trades, profit / loss and win-rate.
+   Pick a date above the box to see that day's suggestions, trades, profit / loss and win-rate. Under it you also get the
+   overall **win rate, profit factor, expectancy and max drawdown**.
+
+**Moving the chart**
+Drag the chart to look at older candles, pinch (or scroll the mouse wheel) to zoom, or tap **1D / 1W / 1M** above it. Moving the
+chart only changes what you see - the call is decided from the data and is never changed by where the chart is. The round **➜**
+button on the chart's bottom-right corner takes you back to the live candles in one touch. On a phone, touch the page just outside
+the chart to scroll the page itself.
 
 **What is checked before any call (all of it, every time)**
 Market hours and data freshness · sideways market · the bigger timeframe's trend · Nifty's trend · this timeframe's
@@ -996,16 +1465,37 @@ Not checked: news, results dates, global cues, circuit / ban lists - look at tho
 Half the quantity is booked at Target 1; the stop for the rest moves to the entry; the rest exits at Target 2, back at the
 entry, or at the 3:15 PM square-off (intraday). If one candle touches both the stop and a target, the stop is assumed first.
 "ENTER NOW" calls are assumed filled at the suggested price. Brokerage, taxes and slippage are not deducted, and the P&L is for
-the stock itself (option premiums will move differently). Win-rate = winning trades ÷ finished trades.
+the stock itself (option premiums will move differently).
+- **Win rate** = winning trades ÷ finished trades · **Profit factor** = money won ÷ money lost (above 1 = profitable) ·
+  **Expectancy** = average profit or loss per trade · **Max drawdown** = the biggest fall from a profit peak.
+
+**Market and Watchlist**
+The **Market** tab shows Nifty 50, Bank Nifty, Financial Services, Midcap and the VIX, plus sector performance (today / 1 week /
+1 month / 3 months). The **Watchlist** tab keeps your own symbols (also ☆ on the Trade tab); they are scanned in the background and
+listed first in the symbol lists.
+
+**Back-test**
+The Back-test tab replays the same rules over the last 1-6 months of past candles and records every call it would have made, with
+the same win rate / profit factor / expectancy / drawdown numbers. Yahoo gives only ~60 days of 15m and 5m candles, so for 6 months
+use 1h and 1d. It is an estimate, not a promise.
 
 **BTST (buy near the close, sell next morning)**
 Around 3:00 PM IST open the BTST tab and tap Scan now. Read the Nifty trend line first, check the flags and the room to the next
 resistance, buy near the close with the stop in the plan, and exit next morning at the targets or by about 10:30 AM.
 
+**Saving your data (so a restart erases nothing)**
+Calls, watchlist and settings are saved to a private branch called `data` in your own GitHub repository once you add `GITHUB_TOKEN`
+and `GITHUB_REPO` in the Streamlit app's Secrets (Settings → "How to make the data permanent"). The status line at the top says
+**💾 saved** when it works and **⚠️ not permanent** when it does not.
+
+**Keep it running when the page is closed**
+A free Streamlit app sleeps when nobody opens it, so it cannot scan by itself. The file `.github/workflows/market-lens-scan.yml`
+makes GitHub run `scan_job.py` every 10 minutes on market days: it finds calls, records them and follows running calls to the
+target or stop-loss, then saves to the same `data` branch. Open the page any time and everything is already there. GitHub's timer can
+be a few minutes late, and Yahoo may sometimes refuse a GitHub server - the Settings panel shows when the job last ran.
+
 **Be careful with**
-- The rules are rule-based and **not back-tested on real data**. Paper-trade first.
-- Calls are saved on the server. If the free app restarts they can be lost - use Settings → Download journal backup.
-- The auto-scanner only works while the free app is awake; it cannot send phone alerts. If a call matters, open the app.
+- The rules are rule-based. Run the Back-test and paper-trade before using real money.
 - Yahoo data is free and can lag up to ~15 minutes. Always confirm the live price in your broker before ordering.
 - Gaps can jump over a stop-loss. Never risk money you cannot afford to lose.
 """
@@ -1015,18 +1505,28 @@ resistance, buy near the close with the stop in the plan, and exit next morning 
 # --------------------------------------------------------------------------
 # page
 # --------------------------------------------------------------------------
-tab_t, tab_a, tab_b, tab_g = st.tabs(["🎯 Trade", "📊 Analyze", "🌙 BTST", "ℹ️ Guide"])
-with tab_t:
-    if live_mode and hasattr(st, "fragment"):
-        st.fragment(run_every=60)(render_trade)()
-    elif hasattr(st, "fragment"):
-        st.fragment(render_trade)()
+def in_fragment(fn, every=None) -> None:
+    """Run a tab inside a fragment so touching a chart or a button there does not redo the whole page."""
+    if hasattr(st, "fragment"):
+        (st.fragment(run_every=every)(fn) if every else st.fragment(fn))()
     else:
-        render_trade()
+        fn()
+
+
+tab_t, tab_a, tab_b, tab_m, tab_w, tab_bt, tab_g = st.tabs(
+    ["🎯 Trade", "📊 Analyze", "🌙 BTST", "🏛️ Market", "⭐ Watchlist", "🧪 Back-test", "ℹ️ Guide"])
+with tab_t:
+    in_fragment(render_trade, 60 if live_mode else None)
 with tab_a:
-    render_analyze()
+    in_fragment(render_analyze)
 with tab_b:
-    render_btst()
+    in_fragment(render_btst)
+with tab_m:
+    in_fragment(render_market)
+with tab_w:
+    in_fragment(render_watchlist)
+with tab_bt:
+    in_fragment(render_backtest, 3 if bt_runner.running() else None)
 with tab_g:
     render_guide()
 
