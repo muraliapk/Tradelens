@@ -16,13 +16,19 @@ How a result is counted (same rules for every call, so the win-rate is honest):
 """
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import math
 import os
 import re
 import tempfile
 import threading
+import time
 import traceback
+import urllib.error
+import urllib.parse
+import urllib.request
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Dict, List, Optional, Tuple
 
@@ -96,7 +102,7 @@ def make_record(plan: dict, now) -> dict:
     anchor = pd.Timestamp(plan["anchor_time"])
     market = plan["entry_mode"] == "market"
     rec = {
-        "id": f"{now:%Y%m%d%H%M%S}-{_slug(plan['symbol'])}-{tf}",
+        "id": f"{anchor:%Y%m%d%H%M}-{_slug(plan['symbol'])}-{tf}-{'L' if plan['side'] == 'long' else 'S'}",
         "symbol": plan["symbol"], "tf": tf, "side": plan["side"], "side_text": plan["side_text"],
         "kind": plan["kind"], "label": plan["label"], "entry_mode": plan["entry_mode"],
         "entry": float(plan["entry"]), "stop": float(plan["stop"]), "t1": float(plan["t1"]), "t2": float(plan["t2"]),
@@ -112,6 +118,7 @@ def make_record(plan: dict, now) -> dict:
         "entry_bar": None, "t1_hit": False, "t1_time": None, "t1_bar": None, "bars_held": 0,
         "exit_time": None, "exit_price": None, "pnl_per_share": None, "pnl_amount": None, "r_multiple": None,
         "last_price": float(plan["issued_price"]), "last_seen": None, "cursor": None, "updated_at": _iso(now),
+        "source": "live", "rev": 1, "created_at": _iso(ist_now()),
     }
     return jsonable(rec)
 
@@ -345,8 +352,254 @@ def day_stats(records: List[dict], day) -> dict:
 
 
 # --------------------------------------------------------------------------
-# the journal (JSON file, thread-safe)
+# performance numbers (win rate, profit factor, max drawdown, expectancy)
 # --------------------------------------------------------------------------
+def _exit_key(r: dict) -> str:
+    return r.get("exit_time") or r.get("updated_at") or r.get("issued_at") or ""
+
+
+def performance(records: List[dict], capital: Optional[float] = None) -> dict:
+    """
+    Numbers for the FINISHED trades in `records` (calls that were entered and have closed).
+      win rate       = winning trades / finished trades
+      profit factor  = money won on winners / money lost on losers   (above 1 = made money overall)
+      expectancy     = average profit or loss per trade, in rupees and in R (1R = the risk taken on that trade)
+      max drawdown   = the biggest fall from a peak of the running profit curve (starting at zero)
+    """
+    trades = [r for r in records if r.get("state") == "CLOSED" and r.get("fill_price") is not None
+              and r.get("pnl_amount") is not None]
+    trades.sort(key=_exit_key)
+    n = len(trades)
+    out = {"trades": n, "wins": 0, "losses": 0, "flats": 0, "win_rate": None, "gross_profit": 0.0, "gross_loss": 0.0,
+           "net": 0.0, "profit_factor": None, "pf_note": "no finished trades yet", "expectancy": None,
+           "expectancy_r": None, "avg_win": None, "avg_loss": None, "payoff": None, "max_dd": 0.0, "max_dd_pct": None,
+           "best": None, "worst": None, "max_losing_streak": 0, "curve": [], "curve_times": []}
+    if n == 0:
+        return out
+    pnl = [float(r["pnl_amount"]) for r in trades]
+    wins = [r for r in trades if r.get("result") == "WIN"]
+    losses = [r for r in trades if r.get("result") == "LOSS"]
+    out.update(wins=len(wins), losses=len(losses), flats=n - len(wins) - len(losses))
+    out["win_rate"] = 100.0 * len(wins) / n
+    gp = float(sum(p for p in pnl if p > 0))
+    gl = float(sum(p for p in pnl if p < 0))
+    out.update(gross_profit=gp, gross_loss=gl, net=float(sum(pnl)))
+    if gl < 0:
+        out["profit_factor"], out["pf_note"] = gp / abs(gl), ""
+    elif gp > 0:
+        out["profit_factor"], out["pf_note"] = float("inf"), "no losing trade yet"
+    else:
+        out["pf_note"] = "no winning or losing money yet"
+    out["expectancy"] = float(np.mean(pnl))
+    rs = [float(r["r_multiple"]) for r in trades if r.get("r_multiple") is not None]
+    out["expectancy_r"] = float(np.mean(rs)) if rs else None
+    wp = [float(r["pnl_amount"]) for r in wins]
+    lp = [float(r["pnl_amount"]) for r in losses]
+    out["avg_win"] = float(np.mean(wp)) if wp else None
+    out["avg_loss"] = float(np.mean(lp)) if lp else None
+    if wp and lp and np.mean(lp) < 0:
+        out["payoff"] = float(np.mean(wp) / abs(np.mean(lp)))
+    out["best"], out["worst"] = float(max(pnl)), float(min(pnl))
+    eq, peak, dd, streak, worst_streak = 0.0, 0.0, 0.0, 0, 0
+    curve, times = [], []
+    for r, p in zip(trades, pnl):
+        eq += p
+        peak = max(peak, eq)
+        dd = max(dd, peak - eq)
+        curve.append(round(eq, 2))
+        times.append(_exit_key(r))
+        if r.get("result") == "LOSS":
+            streak += 1
+            worst_streak = max(worst_streak, streak)
+        else:
+            streak = 0
+    out.update(max_dd=float(dd), curve=curve, curve_times=times, max_losing_streak=worst_streak)
+    if capital and capital > 0:
+        out["max_dd_pct"] = 100.0 * dd / float(capital)
+    return out
+
+
+def by_symbol(records: List[dict]) -> List[dict]:
+    """Per-symbol table for the back-test: trades, win rate and net profit."""
+    rows: Dict[str, List[dict]] = {}
+    for r in records:
+        if r.get("state") == "CLOSED" and r.get("fill_price") is not None and r.get("pnl_amount") is not None:
+            rows.setdefault(r["symbol"], []).append(r)
+    out = []
+    for sym, rs in rows.items():
+        w = sum(1 for r in rs if r.get("result") == "WIN")
+        out.append({"symbol": sym, "trades": len(rs), "win_rate": 100.0 * w / len(rs),
+                    "net": float(sum(r["pnl_amount"] for r in rs))})
+    out.sort(key=lambda d: d["net"], reverse=True)
+    return out
+
+
+# --------------------------------------------------------------------------
+# storage back-ends
+#   LocalStore  : a file next to the app. Free Streamlit apps lose it when they restart / redeploy.
+#   GithubStore : one file on a separate branch (default "data") of your own GitHub repo. Survives restarts, and the
+#                 background job and the web app can both use it.
+# --------------------------------------------------------------------------
+class StoreError(Exception):
+    pass
+
+
+class StoreConflict(StoreError):
+    pass
+
+
+UNCHANGED = object()
+
+
+def git_blob_sha(data: bytes) -> str:
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+class LocalStore:
+    kind = "local"
+    persistent = False
+
+    def __init__(self, path: str):
+        self.path = path
+
+    def read(self, only_if_changed: bool = False):
+        if not os.path.exists(self.path):
+            return None
+        with open(self.path, "r", encoding="utf-8") as fh:
+            return fh.read()
+
+    def write(self, text: str, message: str = "") -> None:
+        tmp = self.path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp, self.path)
+
+    def describe(self) -> str:
+        return "this server only (lost when the free app restarts)"
+
+
+class GithubStore:
+    kind = "github"
+    persistent = True
+
+    def __init__(self, token: str, repo: str, branch: str = "data", path: str = "journal.json",
+                 api: str = "https://api.github.com", timeout: float = 25.0):
+        self.token, self.repo, self.branch, self.path = token.strip(), repo.strip().strip("/"), branch, path
+        self.api, self.timeout = api.rstrip("/"), timeout
+        self._sha: Optional[str] = None
+        self._etag: Optional[str] = None
+        self._lock = threading.RLock()
+
+    # -- plumbing -------------------------------------------------------------
+    def _headers(self, extra: Optional[dict] = None) -> dict:
+        h = {"Authorization": f"Bearer {self.token}", "X-GitHub-Api-Version": "2022-11-28",
+             "User-Agent": "market-lens", "Accept": "application/vnd.github+json"}
+        if extra:
+            h.update(extra)
+        return h
+
+    def _req(self, method: str, url: str, body: Optional[dict] = None, headers: Optional[dict] = None):
+        data = json.dumps(body).encode("utf-8") if body is not None else None
+        hdrs = self._headers(headers)
+        if data is not None:
+            hdrs["Content-Type"] = "application/json"
+        req = urllib.request.Request(url, data=data, method=method, headers=hdrs)
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                return resp.status, resp.headers, resp.read()
+        except urllib.error.HTTPError as e:
+            try:
+                payload = e.read()
+            except Exception:
+                payload = b""
+            return e.code, e.headers, payload
+        except Exception as exc:
+            raise StoreError(f"network problem talking to GitHub: {exc}")
+
+    def _file_url(self) -> str:
+        return f"{self.api}/repos/{self.repo}/contents/{urllib.parse.quote(self.path)}"
+
+    @staticmethod
+    def _msg(payload: bytes) -> str:
+        try:
+            return str(json.loads(payload.decode("utf-8")).get("message", ""))[:200]
+        except Exception:
+            return payload[:120].decode("utf-8", "replace")
+
+    # -- read / write ---------------------------------------------------------
+    def read(self, only_if_changed: bool = False):
+        with self._lock:
+            hdrs = {"Accept": "application/vnd.github.raw+json"}
+            if only_if_changed and self._etag:
+                hdrs["If-None-Match"] = self._etag
+            url = self._file_url() + "?ref=" + urllib.parse.quote(self.branch, safe="")
+            status, rh, payload = self._req("GET", url, headers=hdrs)
+            if status == 304:
+                return UNCHANGED
+            if status == 404:
+                self._sha = self._etag = None
+                return None
+            if status == 401 or status == 403:
+                raise StoreError(f"GitHub refused the token ({status}): {self._msg(payload)}. Check the token and its "
+                                 "'Contents: read and write' permission for this repository.")
+            if status != 200:
+                raise StoreError(f"GitHub read failed ({status}): {self._msg(payload)}")
+            self._etag = rh.get("ETag")
+            self._sha = git_blob_sha(payload)
+            return payload.decode("utf-8")
+
+    def _ensure_branch(self) -> None:
+        status, _, payload = self._req("GET", f"{self.api}/repos/{self.repo}")
+        if status != 200:
+            raise StoreError(f"cannot read the repository ({status}): {self._msg(payload)}")
+        default = json.loads(payload.decode("utf-8")).get("default_branch", "main")
+        status, _, payload = self._req("GET", f"{self.api}/repos/{self.repo}/git/ref/heads/{urllib.parse.quote(default)}")
+        if status != 200:
+            raise StoreError(f"cannot read branch {default} ({status}): {self._msg(payload)}")
+        sha = json.loads(payload.decode("utf-8"))["object"]["sha"]
+        status, _, payload = self._req("POST", f"{self.api}/repos/{self.repo}/git/refs",
+                                       {"ref": f"refs/heads/{self.branch}", "sha": sha})
+        if status not in (200, 201) and "already exists" not in self._msg(payload).lower():
+            raise StoreError(f"cannot create branch {self.branch} ({status}): {self._msg(payload)}")
+
+    def write(self, text: str, message: str = "Market Lens data") -> None:
+        with self._lock:
+            for attempt in (0, 1):
+                body = {"message": message, "content": base64.b64encode(text.encode("utf-8")).decode("ascii"),
+                        "branch": self.branch}
+                if self._sha:
+                    body["sha"] = self._sha
+                status, _, payload = self._req("PUT", self._file_url(), body)
+                if status in (200, 201):
+                    try:
+                        self._sha = json.loads(payload.decode("utf-8"))["content"]["sha"]
+                    except Exception:
+                        self._sha = git_blob_sha(text.encode("utf-8"))
+                    self._etag = None
+                    return
+                msg = self._msg(payload)
+                if status == 409 or (status == 422 and "sha" in msg.lower()):
+                    raise StoreConflict(msg or "the file changed on GitHub meanwhile")
+                if attempt == 0 and status in (404, 422) and ("branch" in msg.lower() or "not found" in msg.lower()):
+                    self._ensure_branch()
+                    self._sha = None
+                    continue
+                if status in (401, 403):
+                    raise StoreError(f"GitHub refused the token ({status}): {msg}. The token needs 'Contents: read and "
+                                     "write' permission for this repository.")
+                raise StoreError(f"GitHub write failed ({status}): {msg}")
+
+    def describe(self) -> str:
+        return f"GitHub ({self.repo}, branch {self.branch})"
+
+
+# --------------------------------------------------------------------------
+# the journal (thread-safe; local file cache + optional GitHub copy)
+# --------------------------------------------------------------------------
+PUSH_EVERY_S = 600            # unimportant changes (a price tick on a running call) are pushed at most this often
+SYNC_EVERY_S = 20
+
+
 def default_path() -> str:
     here = os.path.dirname(os.path.abspath(__file__))
     for base in (os.path.join(here, "data"), os.path.join(tempfile.gettempdir(), "marketlens")):
@@ -362,37 +615,213 @@ def default_path() -> str:
     return os.path.join(tempfile.gettempdir(), "marketlens_journal.json")
 
 
+def _rank(r: dict):
+    return (1 if r.get("state") == "CLOSED" else 0, int(r.get("rev") or 0), r.get("updated_at") or "")
+
+
+def _sig(r: dict):
+    return (r.get("state"), r.get("t1_hit"), r.get("fill_price"), r.get("exit_price"), r.get("cursor"),
+            r.get("outcome"), r.get("bars_held"))
+
+
 class Journal:
-    def __init__(self, path: Optional[str] = None):
+    """
+    All calls, plus the watch-list and settings (so a restart loses nothing).
+    With `remote` set, every important change (new call, entry, target / stop-loss hit, erase, settings) is also saved to
+    GitHub, and changes made by the background job are merged in. Two copies of one call are merged like this: a finished
+    call beats an unfinished one, otherwise the one with the higher revision wins.
+    """
+
+    def __init__(self, path: Optional[str] = None, remote=None, persist_local: bool = True):
         self.path = path or default_path()
+        self.remote = remote
+        self.persist_local = persist_local
         self._lock = threading.RLock()
+        self._net_lock = threading.Lock()
         self._recs: Dict[str, dict] = {}
+        self.watchlist: Optional[List[str]] = None
+        self.settings: dict = {}
+        self.meta_rev = 0
+        self.cleared_at: Optional[str] = None
+        self.job_heartbeat: Optional[str] = None
         self.load_error: Optional[str] = None
-        self._load()
+        self.sync_error: Optional[str] = None
+        self.push_error: Optional[str] = None
+        self._dirty = False
+        self._last_push = 0.0
+        self._last_sync = 0.0
+        self.last_remote_ok: Optional[str] = None
+        self._load_local()
+        if self.remote is not None:
+            self.sync(force=True)
 
     # -- storage ------------------------------------------------------------
-    def _load(self) -> None:
+    def _load_local(self) -> None:
+        if not self.persist_local:
+            return
         with self._lock:
             try:
                 if os.path.exists(self.path):
                     with open(self.path, "r", encoding="utf-8") as fh:
                         data = json.load(fh)
-                    self._recs = {r["id"]: r for r in data.get("calls", []) if isinstance(r, dict) and "id" in r}
+                    self._merge(data)
             except Exception as exc:
                 self.load_error = f"Could not read the journal file ({exc}). Starting empty."
                 self._recs = {}
 
+    def _payload(self) -> dict:
+        return {"version": 2, "calls": list(self._recs.values()), "cleared_at": self.cleared_at,
+                "watchlist": self.watchlist, "settings": self.settings, "meta_rev": self.meta_rev,
+                "job_heartbeat": self.job_heartbeat}
+
     def _save(self) -> None:
+        if not self.persist_local:
+            return
         tmp = self.path + ".tmp"
         try:
             with open(tmp, "w", encoding="utf-8") as fh:
-                json.dump({"version": 1, "calls": list(self._recs.values())}, fh)
+                json.dump(self._payload(), fh)
             os.replace(tmp, self.path)
         except Exception as exc:
             self.load_error = f"Could not save the journal ({exc})."
 
+    def _merge(self, data: dict) -> bool:
+        """Fold another copy (file, GitHub, backup) into memory. Returns True if anything changed."""
+        changed = False
+        with self._lock:
+            cl = data.get("cleared_at")
+            if cl and (self.cleared_at is None or cl > self.cleared_at):
+                self.cleared_at = cl
+                for rid in [k for k, r in self._recs.items() if (r.get("created_at") or r.get("issued_at") or "") <= cl]:
+                    del self._recs[rid]
+                    changed = True
+            for r in data.get("calls", []) or []:
+                if not (isinstance(r, dict) and "id" in r and "symbol" in r):
+                    continue
+                if self.cleared_at and (r.get("created_at") or r.get("issued_at") or "") <= self.cleared_at:
+                    continue
+                cur = self._recs.get(r["id"])
+                if cur is None or _rank(r) > _rank(cur):
+                    self._recs[r["id"]] = r
+                    changed = True
+            if int(data.get("meta_rev") or 0) > self.meta_rev:
+                self.meta_rev = int(data["meta_rev"])
+                self.watchlist = data.get("watchlist")
+                self.settings = dict(data.get("settings") or {})
+                changed = True
+            hb = data.get("job_heartbeat")
+            if hb and (self.job_heartbeat is None or hb > self.job_heartbeat):
+                self.job_heartbeat = hb
+                changed = True
+        return changed
+
+    # -- GitHub sync --------------------------------------------------------
+    def sync(self, force: bool = False, max_age: float = SYNC_EVERY_S) -> bool:
+        """Pull changes made elsewhere (the background job, another phone). Cheap: GitHub answers 'not modified'."""
+        if self.remote is None:
+            return False
+        if not force and time.time() - self._last_sync < max_age:
+            return False
+        self._last_sync = time.time()
+        seed = False
+        with self._net_lock:
+            try:
+                text = self.remote.read(only_if_changed=not force)
+            except Exception as exc:
+                self.sync_error = str(exc)
+                return False
+            self.sync_error = None
+            self.last_remote_ok = _iso(ist_now())
+            if text is UNCHANGED:
+                return False
+            changed = False
+            if text:
+                try:
+                    changed = self._merge(json.loads(text))
+                except Exception as exc:
+                    self.sync_error = f"GitHub copy is not readable ({exc})."
+                    return False
+            else:
+                seed = bool(self._recs or self.settings or self.watchlist is not None)
+        if changed:
+            with self._lock:
+                self._save()
+        if seed:                                   # first run with GitHub: upload what we already have
+            self._dirty = True
+            self.push()
+        return changed
+
+    def push(self) -> bool:
+        """Save everything to GitHub now (merging with whatever is there first)."""
+        if self.remote is None:
+            return True
+        with self._net_lock:
+            for _ in range(4):
+                try:
+                    text = self.remote.read()
+                    if text:
+                        try:
+                            self._merge(json.loads(text))
+                        except Exception:
+                            pass
+                    with self._lock:
+                        body = json.dumps(self._payload())
+                    self.remote.write(body, "Market Lens data " + _iso(ist_now()))
+                    self._dirty = False
+                    self._last_push = time.time()
+                    self.push_error = None
+                    self.last_remote_ok = _iso(ist_now())
+                    with self._lock:
+                        self._save()
+                    return True
+                except StoreConflict:
+                    time.sleep(0.4)
+                    continue
+                except Exception as exc:
+                    self.push_error = str(exc)
+                    return False
+            self.push_error = "GitHub kept changing while saving - will retry."
+            return False
+
+    def _after_change(self, important: bool) -> None:
+        if self.remote is None:
+            return
+        self._dirty = True
+        if important or time.time() - self._last_push >= PUSH_EVERY_S:
+            self.push()
+
+    def flush(self) -> None:
+        """Push anything unsaved (the background job calls this before it exits)."""
+        if self.remote is not None and self._dirty:
+            self.push()
+
+    def storage_status(self) -> dict:
+        return {"kind": self.remote.kind if self.remote else "local",
+                "persistent": bool(self.remote and getattr(self.remote, "persistent", False)),
+                "where": self.remote.describe() if self.remote else "this server only (lost when the free app restarts)",
+                "sync_error": self.sync_error, "push_error": self.push_error, "unsaved": self._dirty,
+                "last_ok": self.last_remote_ok, "job_heartbeat": self.job_heartbeat}
+
+    def job_alive(self, within_min: float = 25.0) -> bool:
+        """True when the background job (GitHub Actions) has run recently - the web app then does not scan twice."""
+        hb = _ts(self.job_heartbeat)
+        if hb is None:
+            return False
+        return (ist_now() - hb).total_seconds() <= within_min * 60.0
+
+    def beat(self, push: bool = True) -> None:
+        """The background job says 'I ran just now'."""
+        with self._lock:
+            self.job_heartbeat = _iso(ist_now())
+            self._save()
+        if push:
+            self._after_change(True)
+        else:
+            self._dirty = self.remote is not None
+
     # -- reads --------------------------------------------------------------
     def all(self) -> List[dict]:
+        self.sync()
         with self._lock:
             recs = [json.loads(json.dumps(r)) for r in self._recs.values()]
         recs.sort(key=lambda r: r["issued_at"], reverse=True)
@@ -404,7 +833,11 @@ class Journal:
             return json.loads(json.dumps(r)) if r else None
 
     def open_records(self) -> List[dict]:
-        return [r for r in self.all() if r["state"] in OPEN_STATES]
+        self.sync()
+        with self._lock:
+            recs = [json.loads(json.dumps(r)) for r in self._recs.values() if r["state"] in OPEN_STATES]
+        recs.sort(key=lambda r: r["issued_at"], reverse=True)
+        return recs
 
     def open_for(self, symbol: str) -> Optional[dict]:
         for r in self.open_records():
@@ -413,10 +846,13 @@ class Journal:
         return None
 
     def latest_for(self, symbol: str, tf: str) -> Optional[dict]:
-        for r in self.all():
-            if r["symbol"].upper() == symbol.upper() and r["tf"] == tf:
-                return r
-        return None
+        self.sync()
+        best = None
+        with self._lock:
+            for r in self._recs.values():
+                if r["symbol"].upper() == symbol.upper() and r["tf"] == tf and (best is None or r["issued_at"] > best["issued_at"]):
+                    best = r
+            return json.loads(json.dumps(best)) if best else None
 
     # -- the rules that keep calls from piling up ---------------------------
     def block_reason(self, symbol: str, tf: str, now) -> Optional[str]:
@@ -430,31 +866,76 @@ class Journal:
             wait_until = _ts(recent["exit_time"]) + pd.Timedelta(minutes=COOLDOWN_BARS * AD.INTERVAL_MIN.get(tf, 1440))
             if now < wait_until:
                 return f"Cooling off after a stop-loss on {symbol}: a new idea is allowed after {AD._hm(wait_until)}."
-        if len(self.open_records()) >= MAX_OPEN:
+        with self._lock:
+            n_open = sum(1 for r in self._recs.values() if r["state"] in OPEN_STATES)
+        if n_open >= MAX_OPEN:
             return f"{MAX_OPEN} calls are already running - finish some before taking more."
         return None
 
     # -- writes -------------------------------------------------------------
-    def issue(self, plan: dict, now) -> Optional[dict]:
+    def issue(self, plan: dict, now, source: str = "live") -> Optional[dict]:
         """Freeze a new call. Returns the record, or None if the rules say no (or it already exists)."""
+        self.sync()
         with self._lock:
             reason = self.block_reason(plan["symbol"], plan["tf"], now)
             if reason:
                 return None
             rec = make_record(plan, now)
+            rec["source"] = source
             for r in self._recs.values():
                 if r["symbol"] == rec["symbol"] and r["tf"] == rec["tf"] and r["anchor_time"] == rec["anchor_time"] \
                         and r["side"] == rec["side"]:
                     return None                                   # the same candle already produced this call
             self._recs[rec["id"]] = rec
             self._save()
-            return json.loads(json.dumps(rec))
+            out = json.loads(json.dumps(rec))
+        self._after_change(True)
+        return out
 
     def update(self, rec: dict) -> None:
+        important = False
         with self._lock:
-            if rec["id"] in self._recs:
-                self._recs[rec["id"]] = jsonable(rec)
-                self._save()
+            old = self._recs.get(rec["id"])
+            if old is None:
+                return
+            new = jsonable(rec)
+            if _sig(new) != _sig(old):
+                new["rev"] = int(old.get("rev") or 0) + 1
+                important = (new.get("state"), new.get("t1_hit"), new.get("outcome")) != \
+                            (old.get("state"), old.get("t1_hit"), old.get("outcome"))
+            else:
+                new["rev"] = int(old.get("rev") or 0)
+            self._recs[rec["id"]] = new
+            self._save()
+        self._after_change(important)
+
+    def add_many(self, records: List[dict]) -> int:
+        """Bulk insert finished back-test records (already settled)."""
+        n = 0
+        with self._lock:
+            for r in records:
+                if r["id"] not in self._recs:
+                    self._recs[r["id"]] = r
+                    n += 1
+            self._save()
+        self._after_change(True)
+        return n
+
+    def replace_all(self, records: List[dict]) -> int:
+        """Throw away everything and keep exactly `records` (used for the saved back-test result). The erase marker and the
+        new records are stamped so the new ones survive the merge with GitHub."""
+        now = ist_now()
+        stamp = _iso(now + pd.Timedelta(seconds=2))
+        with self._lock:
+            self._recs = {}
+            self.cleared_at = _iso(now)
+            for r in records:
+                r = json.loads(json.dumps(r))
+                r["created_at"] = stamp
+                self._recs[r["id"]] = r
+            self._save()
+        self._after_change(True)
+        return len(records)
 
     def cancel(self, rid: str, now) -> Optional[dict]:
         """The user drops a call (e.g. never took it). It stops counting as a trade."""
@@ -467,12 +948,16 @@ class Journal:
                 r["result"] = "WIN" if (r["pnl_amount"] or 0) > 0 else "LOSS" if (r["pnl_amount"] or 0) < 0 else "FLAT"
             else:
                 _close(r, "CANCELLED", None, now, "Dropped by you before it filled.")
+            r["rev"] = int(r.get("rev") or 0) + 1
+            r["updated_at"] = _iso(ist_now())
             self._save()
-            return json.loads(json.dumps(r))
+            out = json.loads(json.dumps(r))
+        self._after_change(True)
+        return out
 
     def export_text(self) -> str:
         with self._lock:
-            return json.dumps({"version": 1, "calls": list(self._recs.values())}, indent=1)
+            return json.dumps(self._payload(), indent=1)
 
     def import_text(self, text: str) -> int:
         data = json.loads(text)
@@ -480,16 +965,61 @@ class Journal:
         with self._lock:
             for r in data.get("calls", []):
                 if isinstance(r, dict) and "id" in r and "symbol" in r and r["id"] not in self._recs:
+                    r.setdefault("created_at", r.get("issued_at"))
+                    r.setdefault("rev", 1)
                     self._recs[r["id"]] = r
                     added += 1
             if added:
                 self._save()
+        if added:
+            self._after_change(True)
         return added
 
     def clear(self) -> None:
+        """Erase every call (and tell GitHub, so the erase sticks)."""
         with self._lock:
             self._recs = {}
+            self.cleared_at = _iso(ist_now())
             self._save()
+        self._after_change(True)
+
+    # -- watch-list and settings (kept with the calls, so they survive restarts too) -------------
+    def get_watchlist(self) -> Optional[List[str]]:
+        self.sync()
+        with self._lock:
+            return list(self.watchlist) if self.watchlist is not None else None
+
+    def set_watchlist(self, symbols: List[str]) -> None:
+        clean, seen = [], set()
+        for s in symbols:
+            s = str(s).strip().upper()
+            if s and s not in seen:
+                seen.add(s)
+                clean.append(s)
+        with self._lock:
+            if self.watchlist == clean:
+                return
+            self.watchlist = clean
+            self.meta_rev += 1
+            self._save()
+        self._after_change(True)
+
+    def get_settings(self) -> dict:
+        self.sync()
+        with self._lock:
+            return dict(self.settings)
+
+    def update_settings(self, **kw) -> bool:
+        with self._lock:
+            cur = dict(self.settings)
+            cur.update({k: jsonable(v) for k, v in kw.items()})
+            if cur == self.settings:
+                return False
+            self.settings = cur
+            self.meta_rev += 1
+            self._save()
+        self._after_change(True)
+        return True
 
 
 # --------------------------------------------------------------------------
@@ -508,7 +1038,7 @@ class Scanner:
         self.fetch = fetch
         self.prefetch = prefetch
         self.cfg = {"enabled": True, "symbols": [], "tfs": ["15m"], "capital": 100000.0, "risk_pct": 1.0,
-                    "min_score": AD.MIN_SCORE}
+                    "min_score": AD.MIN_SCORE, "fast": False}
         self.status = {"last_scan": None, "scanned": 0, "issued_last": 0, "error": None, "scans": 0,
                        "last_track": None, "running": False}
         self._cfg_lock = threading.Lock()
@@ -517,6 +1047,7 @@ class Scanner:
         self._stop = threading.Event()
         self._last_boundary: Optional[pd.Timestamp] = None
         self._last_track: Optional[pd.Timestamp] = None
+        self.source = "live"                  # "backtest" when the back-tester drives this scanner
 
     def configure(self, **kw) -> None:
         with self._cfg_lock:
@@ -564,6 +1095,7 @@ class Scanner:
             return out
         try:
             self.status["running"] = True
+            self.journal.sync()
             out["tracked"] = self.update_open(now)
             if AD.session_open(now) and cfg["symbols"] and cfg["tfs"]:
                 tfs = [t for t in cfg["tfs"] if t in AD.TRADE_TFS]
@@ -585,7 +1117,7 @@ class Scanner:
                             continue
                         try:
                             res = AD.evaluate(sym, tf, self._frames(sym, tf), bench, now, cfg["capital"], cfg["risk_pct"],
-                                              None, cfg["min_score"])
+                                              None, cfg["min_score"], fast=bool(cfg.get("fast")))
                             out["scanned"] += 1
                         except Exception as exc:
                             out["errors"].append(f"{sym} {tf}: {exc}")
@@ -594,7 +1126,7 @@ class Scanner:
                             found.append(res)
                 found.sort(key=lambda r: (r["action"] == "ENTER_NOW", r["score"]), reverse=True)
                 for res in found:
-                    rec = self.journal.issue(res["plan"], now)
+                    rec = self.journal.issue(res["plan"], now, self.source)
                     if rec is not None:
                         out["issued"].append(rec)
             self.status.update(last_scan=now, scanned=out["scanned"], issued_last=len(out["issued"]),
@@ -605,6 +1137,10 @@ class Scanner:
         finally:
             self.status["running"] = False
             self._scan_lock.release()
+        try:
+            self.journal.flush()
+        except Exception as exc:
+            out["errors"].append(f"saving: {exc}")
         return out
 
     # -- background thread --------------------------------------------------
@@ -614,7 +1150,10 @@ class Scanner:
             try:
                 now = ist_now()
                 cfg = self._cfg()
-                if cfg["enabled"]:
+                if cfg["enabled"] and self.journal.job_alive():
+                    self.journal.sync(max_age=0)        # the background job is doing the scanning - just stay in step
+                    wait = 60.0
+                elif cfg["enabled"]:
                     if AD.session_open(now):
                         boundary = now.floor("5min")
                         due = self._last_boundary is None or boundary > self._last_boundary
