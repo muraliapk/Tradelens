@@ -784,16 +784,16 @@ def _targets(side: str, entry: float, risk: float, zones: List[dict], atr: float
     if far and abs(edge(far[0]) - entry) <= 4.0 * risk:
         t1 = edge(far[0])
         r1 = f"just before the next {word} {far[0]['mid']:.2f} (strength {far[0]['strength']:.0f})"
-        if len(far) > 1:
+        if len(far) > 1 and abs(edge(far[1]) - entry) <= 6.0 * risk:
             t2 = edge(far[1])
             r2 = f"just before the following {word} {far[1]['mid']:.2f} (strength {far[1]['strength']:.0f})"
         else:
             t2 = entry + sgn * max(2.5 * risk, abs(t1 - entry) + 0.5 * risk)
-            r2 = f"2.5R - no further {word} in range"
+            r2 = f"{abs(t2 - entry) / risk:.1f}R - no further {word} within reach"
     elif far:
         t1, r1 = entry + sgn * 2.0 * risk, f"2R - the next {word} ({far[0]['mid']:.2f}) is far away"
-        t2 = edge(far[0])
-        r2 = f"just before the next {word} {far[0]['mid']:.2f} (strength {far[0]['strength']:.0f})"
+        t2 = entry + sgn * 4.0 * risk                 # a target many times the risk away is not a realistic exit
+        r2 = f"4R - the next {word} ({far[0]['mid']:.2f}) is too far to plan for"
     else:
         t1, r1 = entry + sgn * 1.5 * risk, f"1.5R - no {word} beyond 1R in range"
         t2, r2 = entry + sgn * 2.5 * risk, "2.5R"
