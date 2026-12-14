@@ -194,6 +194,24 @@ def market_context(bdone: Optional[Dict[str, pd.DataFrame]], tf: str) -> dict:
             "regime": regime(bdone.get(key))}
 
 
+_MK_CACHE: dict = {}
+
+
+def _market_cached(bdone: Optional[Dict[str, pd.DataFrame]], tf: str) -> dict:
+    """market_context() depends only on the Nifty candles, which are the same for every symbol in one scan."""
+    try:
+        key = (tf,) + tuple((k, len(v), v.index[-1]) for k, v in sorted((bdone or {}).items()))
+    except Exception:
+        return market_context(bdone, tf)
+    hit = _MK_CACHE.get(key)
+    if hit is None:
+        hit = market_context(bdone, tf)
+        if len(_MK_CACHE) > 64:
+            _MK_CACHE.clear()
+        _MK_CACHE[key] = hit
+    return hit
+
+
 # --------------------------------------------------------------------------
 # F&O guidance (option BUYING only - this tool never suggests writing options)
 # --------------------------------------------------------------------------
@@ -507,8 +525,9 @@ def _assess(s: dict, ctx: dict) -> dict:
 
 def evaluate(symbol: str, tf: str, raw: Dict[str, pd.DataFrame], bench_raw: Optional[Dict[str, pd.DataFrame]],
              now, capital: float = 100000.0, risk_pct: float = 1.0, block_reason: Optional[str] = None,
-             min_score: float = MIN_SCORE) -> dict:
-    """The one entry point. `raw` frames may end with a still-forming candle; completed-only maths happens inside."""
+             min_score: float = MIN_SCORE, fast: bool = False) -> dict:
+    """The one entry point. `raw` frames may end with a still-forming candle; completed-only maths happens inside.
+    `fast=True` (used by the back-test) skips the heavy maths for a sideways instrument, which can never produce a call."""
     now = pd.Timestamp(now)
     res = _base(symbol, tf, now)
     sym_u = symbol.upper().strip()
@@ -529,6 +548,12 @@ def evaluate(symbol: str, tf: str, raw: Dict[str, pd.DataFrame], bench_raw: Opti
     live = float(raw[tf]["Close"].iloc[-1])
     asof = df.index[-1]
     res.update(price=live, asof=asof)
+    if fast:
+        quick = regime(df)
+        if quick["state"] == "SIDEWAYS":
+            res.update(action="AVOID", headline="AVOID TRADING", when=AVOID_TEXT + ".", regime=quick)
+            res["blockers"] = [quick["note"]]
+            return res
 
     # ---- engine + levels (completed candles only) ---------------------------
     try:
@@ -552,7 +577,7 @@ def evaluate(symbol: str, tf: str, raw: Dict[str, pd.DataFrame], bench_raw: Opti
         snap = E.tf_snapshot(done.get(k)) if k in done else None
         if snap:
             htf[k] = snap
-    mk = market_context(bdone, tf)
+    mk = _market_cached(bdone, tf)
     own_reg = regime(df)
     mkt_reg = mk["regime"] if mk.get("available") else None
     res.update(regime=own_reg, market=mk)
