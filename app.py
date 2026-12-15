@@ -5,7 +5,8 @@ Run locally:  streamlit run app.py
 Files:  app.py (this page) · advisor.py (decides BUY side / SELL side / wait / avoid) ·
         journal.py (freezes + tracks every call, saves to GitHub, scanner) · levels.py (support / resistance, volume,
         price action) · engine.py (trend, momentum, volatility ... + BTST scorer) · feed.py (Yahoo data) ·
-        backtest.py (replays the scanner over past candles) · scan_job.py (background job for GitHub Actions)
+        backtest.py (replays the scanner over past candles) · scan_job.py (background job for GitHub Actions) ·
+        daystate.py (choppy-day test, volume spread, day support / resistance) · preopen.py (pre-open status)
 Data: Yahoo Finance via yfinance (free, can lag ~15 min, no guarantees).
 Educational use only - not investment advice.
 """
@@ -26,10 +27,12 @@ import yfinance as yf
 
 import advisor as AD
 import backtest as BT
+import daystate as DS
 import engine as E
 import feed as FD
 import journal as J
 import levels as LV
+import preopen as PO
 
 st.set_page_config(page_title="Market Lens", page_icon="🔍", layout="wide", initial_sidebar_state="collapsed")
 
@@ -163,6 +166,22 @@ div[class*="st-key-live_"] button:hover { filter:brightness(1.1); }
 .ml-bar-track { background:rgba(0,0,0,.22); border-radius:6px; height:.8rem; overflow:hidden; }
 .ml-bar { height:100%; border-radius:6px; } .ml-bar.pos { background:$MINT; } .ml-bar.neg { background:$ROSE; }
 .ml-bar-val { text-align:right; font-variant-numeric:tabular-nums; }
+.ml-sec { display:flex; align-items:center; gap:.5rem; margin:1rem 0 .3rem 0; font-weight:800; font-size:1rem; }
+.ml-sec .n { border-radius:999px; padding:.05rem .6rem; font-size:.78rem; background:$PURPLE; color:#fff !important; }
+.ml-sec.act .n { background:$MINT; color:#0F2A1A !important; }
+.ml-sec.wait .n { background:transparent; border:1px solid $PURPLE; color:$SAND !important; }
+.ml-sec.done .n { background:rgba(232,220,196,.25); color:$SAND !important; }
+.ml-sec.skip .n { background:rgba(232,220,196,.12); color:$MUTED !important; }
+.ml-call.act { border-left:5px solid $MINT; } .ml-call.wait { border-left:5px dashed $PURPLE; }
+.ml-call.skip { opacity:.75; }
+.ml-call .tm { font-size:.8rem; color:$MUTED; margin-top:.25rem; line-height:1.5; }
+.ml-call .tm b { color:$SAND; }
+table.ml-table tr.rs td:first-child { color:$ROSE; font-weight:800; } table.ml-table tr.sp td:first-child { color:$MINT; font-weight:800; }
+table.ml-table tr.px td { background:rgba(139,92,246,.28); font-weight:800; }
+table.ml-table tr.old td { opacity:.55; }
+.ml-warnbox { border:2px solid $ROSE; background:rgba(242,139,130,.12); border-radius:12px; padding:.7rem .9rem; margin:.4rem 0 .8rem 0; }
+.ml-warnbox .t { font-weight:900; font-size:1.05rem; }
+.ml-warnbox ul { margin:.3rem 0 0 0; padding-left:1.1rem; font-size:.88rem; }
 </style>
 """)
 
@@ -361,8 +380,43 @@ def chart_window(d: pd.DataFrame, tf: str, look: str):
     return int(d.index.searchsorted(days[-k])), ""
 
 
-def trade_chart(df: pd.DataFrame, tf: str, lines, atr: float = None, look: str = "Live", uirev: str = "x"):
-    """lines: [(label, price, colour, text colour, dash)]. No indicators, no zones, no volume. Returns (figure, note)."""
+DL_SUP, DL_RES = "#0B8F5A", "#D6453D"           # today's support / resistance lines: thin dash-dot, green / red
+
+
+def _rgba(hexcol: str, a: float) -> str:
+    h = hexcol.lstrip("#")
+    return f"rgba({int(h[0:2], 16)},{int(h[2:4], 16)},{int(h[4:6], 16)},{a})"
+
+
+def draw_day_levels(fig, dlv, ylo: float, yhi: float) -> None:
+    """2 supports + 2 resistances from the day's open, running to the close. A set that was broken fades; the box under the
+    chart keeps the full history."""
+    if not dlv or not dlv.get("ok"):
+        return
+    sets = dlv["sets"]
+    for i, st_ in enumerate(sets):
+        live = i == len(sets) - 1
+        x0 = st_["start"]
+        x1 = dlv["session_end"] if live else (st_["end"] or dlv["session_end"])
+        for key, col in (("R", DL_RES), ("S", DL_SUP)):
+            for ln in st_[key]:
+                y = ln["price"]
+                if not (ylo <= y <= yhi):
+                    continue
+                if live:
+                    fig.add_shape(type="line", xref="x", yref="y", x0=x0, x1=x1, y0=y, y1=y, layer="below",
+                                  line=dict(color=col, width=1.4, dash="dashdot"))
+                    fig.add_annotation(x=0.0, xref="paper", y=y, yref="y", text=f"<b>{ln['label']}</b> {y:,.2f}", showarrow=False,
+                                       xanchor="left", yanchor="bottom" if key == "R" else "top", bgcolor="#FFFFFF",
+                                       bordercolor=col, borderwidth=1, borderpad=1, font=dict(color=col, size=10))
+                else:
+                    fig.add_shape(type="line", xref="x", yref="y", x0=x0, x1=x1, y0=y, y1=y, layer="below",
+                                  line=dict(color=_rgba(col, 0.28), width=1, dash="dot"))
+
+
+def trade_chart(df: pd.DataFrame, tf: str, lines, atr: float = None, look: str = "Live", uirev: str = "x", dlv=None):
+    """lines: [(label, price, colour, text colour, dash)]. Candles, the plan lines and (optionally) today's 2 support +
+    2 resistance lines. No indicators, no zones, no volume. Returns (figure, note)."""
     d = df.tail(1800)
     i0, note_ = chart_window(d, tf, look)
     win = d.iloc[i0:]
@@ -377,6 +431,12 @@ def trade_chart(df: pd.DataFrame, tf: str, lines, atr: float = None, look: str =
         if atr and ref is not None and abs(y - ref) > 6.0 * atr and not label.startswith(("ENTRY", "STOP", "TARGET 1")):
             continue                        # a far-away second target would squash the candles
         ylo, yhi = min(ylo, y), max(yhi, y)
+    act = dlv["active"] if (dlv and dlv.get("ok")) else None
+    if act:                                 # today's lines widen the view only when they are reasonably close
+        span = max(yhi - ylo, 1e-9)
+        for ln in act["R"] + act["S"]:
+            if ylo - 0.5 * span <= ln["price"] <= yhi + 0.5 * span:
+                ylo, yhi = min(ylo, ln["price"]), max(yhi, ln["price"])
     pad = 0.06 * (yhi - ylo) if yhi > ylo else 1.0
     ylo, yhi = ylo - pad, yhi + pad
     for label, y, color, tcolor, dash in lines:
@@ -387,11 +447,14 @@ def trade_chart(df: pd.DataFrame, tf: str, lines, atr: float = None, look: str =
         fig.add_annotation(x=1.0, xref="paper", y=y, yref="y", text=f"<b>{label} {y:,.2f}</b>", showarrow=False,
                            xanchor="right", yanchor="bottom" if above else "top", bgcolor=color,
                            font=dict(color=tcolor, size=11), borderpad=2)
+    draw_day_levels(fig, dlv, ylo, yhi)
     breaks = [dict(bounds=["sat", "mon"])]
     if tf in AD.INTRADAY:
         breaks.append(dict(bounds=[15.5, 9.25], pattern="hour"))
     half = pd.Timedelta(seconds=BAR_SECONDS.get(tf, 86400) * 0.6)
     x0, x1 = win.index[0] - half, win.index[-1] + half
+    if act and look == "Live" and tf in AD.INTRADAY:                  # leave room on the right so the lines are seen running on
+        x1 = max(x1, min(dlv["session_end"], win.index[-1] + 6 * pd.Timedelta(seconds=BAR_SECONDS[tf])))
     fig.update_xaxes(rangebreaks=breaks, range=[x0, x1], showgrid=True, gridcolor=CHART_GRID, color=CHART_TEXT,
                      linecolor=CHART_GRID, rangeslider_visible=False)
     fig.update_yaxes(range=[ylo, yhi], gridcolor=CHART_GRID, color=CHART_TEXT, zeroline=False, side="left")
@@ -429,7 +492,7 @@ def _keyed_container(key: str):
         return st.container()
 
 
-def chart_block(ns: str, df: pd.DataFrame, tf: str, lines, atr, sym: str) -> None:
+def chart_block(ns: str, df: pd.DataFrame, tf: str, lines, atr, sym: str, dlv=None) -> None:
     """One chart with its 'look back' choices and the round LIVE arrow. `ns` keeps every chart's state and keys apart."""
     opts = [name for name, _ in LOOKBACKS.get(tf, LOOKBACKS["1d"])]
     look_key, rev_key = f"{ns}_look", f"{ns}_rev"
@@ -439,12 +502,15 @@ def chart_block(ns: str, df: pd.DataFrame, tf: str, lines, atr, sym: str) -> Non
     st.radio("Look back", opts, horizontal=True, key=look_key, label_visibility="collapsed")
     look = st.session_state[look_key]
     uirev = f"{ns}|{sym}|{tf}|{look}|{st.session_state[rev_key]}"      # same text = the chart keeps wherever you moved it
-    fig, wnote = trade_chart(df, tf, lines, atr, look, uirev)
+    fig, wnote = trade_chart(df, tf, lines, atr, look, uirev, dlv)
     with _keyed_container(f"cbox_{ns}"):
         show_plot(fig, f"chart_{ns}")
         st.button("➜", key=f"live_{ns}", help="Back to the live candles", on_click=_go_live, args=(ns,))
     st.caption("Drag to move the chart · pinch or scroll to zoom · the round ➜ button (bottom-right) returns to live. "
-               "Moving the chart never changes a call." + (f" {wnote}" if wnote else ""))
+               "Moving the chart never changes a call."
+               + (" Thin dash-dot lines = today's 2 supports (green) and 2 resistances (red) drawn from the open price; faded lines "
+                  "were broken earlier (listed in the box below)." if (dlv and dlv.get("ok")) else "")
+               + (f" {wnote}" if wnote else ""))
 
 
 # --------------------------------------------------------------------------
@@ -470,7 +536,9 @@ def save_settings() -> None:
             min_score=int(ss.get("s_score", AD.MIN_SCORE)), live_mode=bool(ss.get("s_live", True)),
             cost_pct=float(ss.get("s_cost", 0.25)), threshold=int(ss.get("s_thr", 70)),
             scan_on=bool(ss.get("s_scan", True)), scan_tfs=list(ss.get("s_tfs") or ["15m"]),
-            scan_scope=str(ss.get("s_scope", "both")))
+            scan_scope=str(ss.get("s_scope", "both")), day_stop=int(ss.get("s_daystop", J.DAY_STOP_LIMIT)),
+            same_side=int(ss.get("s_sameside", J.MAX_SAME_SIDE)), filter_level=str(ss.get("s_filter", "balanced")),
+            first_entry=str(ss.get("s_first", AD.DEFAULT_FIRST_ENTRY)))
     except Exception:
         pass
 
@@ -564,6 +632,24 @@ with st.expander("⚙️ Settings", expanded=False):
     _scopes = list(FD.SCAN_SCOPES)
     scan_scope = st.selectbox("What the scanner watches", _scopes, index=_scopes.index(_sv("scan_scope", "both")) if _sv("scan_scope", "both") in _scopes else 0,
                               format_func=lambda k: FD.SCAN_SCOPES[k], key="s_scope", on_change=save_settings)
+    c5, c6 = st.columns(2)
+    day_stop = c5.number_input("Daily safety stop: stop-losses per day (0 = off)", min_value=0, max_value=10,
+                               value=int(_sv("day_stop", J.DAY_STOP_LIMIT)), step=1, key="s_daystop", on_change=save_settings,
+                               help="After this many stop-losses in one day, no new calls are given until tomorrow.")
+    same_side = c6.number_input("Max calls on the same side (0 = off)", min_value=0, max_value=12,
+                                value=int(_sv("same_side", J.MAX_SAME_SIDE)), step=1, key="s_sameside", on_change=save_settings,
+                                help="All-buy or all-sell calls are really one bet on the market. This stops them piling up.")
+    _filters = {"balanced": "Balanced (recommended)", "strict": "Strict - blocks more days", "off": "Off - only the trend-strength test"}
+    c7, c8 = st.columns(2)
+    filter_level = c7.selectbox("Sideways / choppy-day filter", list(_filters),
+                                index=list(_filters).index(_sv("filter_level", "balanced")) if _sv("filter_level", "balanced") in _filters else 0,
+                                format_func=lambda k: _filters[k], key="s_filter", on_change=save_settings,
+                                help="How readily the day is called choppy. Strict blocks more calls (and more losing trades, and some good ones).")
+    _firsts = ["09:30", "09:45", "10:00", "10:15", "10:30"]
+    first_entry = c8.selectbox("No new calls before", _firsts,
+                               index=_firsts.index(_sv("first_entry", AD.DEFAULT_FIRST_ENTRY)) if _sv("first_entry", AD.DEFAULT_FIRST_ENTRY) in _firsts else 3,
+                               key="s_first", on_change=save_settings,
+                               help="The day cannot be judged sideways or trending in its first minutes, so early calls are guesses.")
     st.caption("More timeframes / symbols = more Yahoo requests. 15m on the Nifty 50 is a good start. "
                "The background job on GitHub uses these same settings.")
     st.markdown("**Journal backup**")
@@ -590,6 +676,9 @@ wl_list = journal.get_watchlist() or []
 universe = FD.scan_universe(scan_scope, wl_list)
 scanner.configure(enabled=bool(scan_on), symbols=universe, tfs=[t for t in (scan_tfs or ["15m"])],
                   capital=float(capital), risk_pct=float(risk_pct), min_score=float(min_score))
+journal.set_limits(max_open=int(_sv("max_open", J.MAX_OPEN)), day_stop=int(day_stop), same_side=int(same_side))
+DS.set_level(filter_level)
+AD.set_first_entry(first_entry)
 scanner.start()
 
 _now0 = J.ist_now()
@@ -682,10 +771,14 @@ def banner_html(side_word=None, side_cls="", action="", action_quiet=False, sub=
 
 
 def plan_grid(rec: dict) -> None:
+    if _is_index(rec["symbol"]):
+        qty_tile = ("Index units", f"{rec['qty']:,}", "sized by risk - for lots see the F&O box", "")
+    else:
+        qty_tile = ("Quantity", f"{rec['qty']:,}", f"capital ₹{(rec.get('capital_used') or 0):,.0f}", "")
     tiles([("Entry", inr(rec["entry"]), "", ""), ("Stop-loss", inr(rec["stop"]), "", ""),
            ("Target 1", inr(rec["t1"]), f"{rec['rr_t1']:.1f}x the risk", ""),
            ("Target 2", inr(rec["t2"]), f"{rec['rr_t2']:.1f}x the risk", ""),
-           ("Quantity", f"{rec['qty']:,}", f"capital ₹{(rec.get('capital_used') or 0):,.0f}", ""),
+           qty_tile,
            ("Max loss", f"₹{rec['risk_amount']:,.0f}", "if the stop-loss hits", "")], accent_first=True)
 
 
@@ -736,6 +829,52 @@ def render_decision(res: dict, last) -> None:
         note(f"Last call on this symbol today: {last['side_text']} {last['tf']} at {hm(last['issued_at'])} - {d['badge']}. {d['detail']}")
 
 
+def _save_lot(sym: str) -> None:
+    try:
+        lots = dict(journal.get_settings().get("lots") or {})
+        lots[sym] = int(st.session_state.get(f"lot_{sym}", 1))
+        journal.update_settings(lots=lots)
+    except Exception:
+        pass
+
+
+def fno_calculator(rec: dict, sym: str, f: dict) -> None:
+    """Rough option prices at the stop-loss / targets and how many lots the risk allows. The LEVELS stay those of the
+    index / stock - only the premium is estimated."""
+    with st.expander("🧮 F&O premium helper - lots and rough option prices"):
+        st.caption(f"Every level (entry, stop-loss, targets) is on the {'index' if _is_index(sym) else 'stock'} itself - you exit "
+                   "by those levels. Type the lot size and the premium of the strike you picked, to see the money side.")
+        c1, c2 = st.columns(2)
+        saved = (SET.get("lots") or {})
+        lot = c1.number_input("Lot size (see your broker)", min_value=1, value=int(saved.get(sym, 1) or 1), step=1,
+                              key=f"lot_{sym}", on_change=_save_lot, args=(sym,))
+        try:
+            prem = c2.number_input("Option premium now (₹ per unit)", min_value=0.0, value=None, step=0.5,
+                                   key=f"prem_{rec['id']}", placeholder="from the option chain")
+        except TypeError:                           # old Streamlit: no empty number box
+            prem = c2.number_input("Option premium now (₹ per unit)", min_value=0.0, value=0.0, step=0.5, key=f"prem_{rec['id']}")
+        if not prem or prem <= 0:
+            st.caption("Waiting for the premium. Nothing is guessed.")
+            return
+        o = AD.option_exits(rec["side"], rec["entry"], rec["stop"], rec["t1"], rec["t2"], int(lot), float(prem),
+                            f.get("strike_kind", "ATM"), float(capital), float(risk_pct))
+        html_table(pd.DataFrame([
+            {"When": "Entry", f"{sym} level": rec["entry"], "Option premium (estimate)": o["premium"]},
+            {"When": "Stop-loss hit", f"{sym} level": rec["stop"], "Option premium (estimate)": o["p_sl"]},
+            {"When": "Target 1 hit", f"{sym} level": rec["t1"], "Option premium (estimate)": o["p_t1"]},
+            {"When": "Target 2 hit", f"{sym} level": rec["t2"], "Option premium (estimate)": o["p_t2"]}]))
+        tiles([("Cost of 1 lot", f"₹{o['cost_lot']:,.0f}", f"{o['lot_size']} units x ₹{o['premium']:,.2f}"),
+               ("Loss at stop-loss", f"-₹{o['loss_lot']:,.0f}", "per lot (estimate)", "loss"),
+               ("Gain at Target 1", f"₹{o['gain_t1_lot']:,.0f}", "per lot (estimate)", "win"),
+               ("Gain at Target 2", f"₹{o['gain_t2_lot']:,.0f}", "per lot (estimate)", "win"),
+               ("Lots within your risk", f"{o['lots']}", f"risk ₹{o['budget']:,.0f} · cash allows {o['lots_cash']}")])
+        if o["lots"] == 0:
+            note(f"Even 1 lot would lose about ₹{o['loss_lot']:,.0f} at the stop-loss - more than your risk of ₹{o['budget']:,.0f}. "
+                 "Skip this one, pick a cheaper strike, or raise the risk % in Settings.", "warn")
+        st.caption(f"Estimate only: the premium is assumed to move about {o['delta']:.1f} of the {'index' if _is_index(sym) else 'stock'}'s move. "
+                   "Time decay, volatility and the bid-ask gap are ignored, so the real premium will differ - exit by the levels, not by the premium.")
+
+
 def fno_block(rec: dict, sym: str) -> None:
     f = rec.get("fno") or {}
     if not f:
@@ -749,6 +888,7 @@ def fno_block(rec: dict, sym: str) -> None:
     with st.expander("F&O details - how to take this trade"):
         for line in f.get("lines", []):
             st.markdown("• " + line)
+    fno_calculator(rec, sym, f)
 
 
 def scorecard_view(rows, score, min_sc, title="Why - every factor checked") -> None:
@@ -831,10 +971,150 @@ def build_view(sym: str, tf: str, now: pd.Timestamp) -> dict:
                       journal.block_reason(sym, tf, now), float(min_score))
     out["res"] = res
     if res["action"] in ("ENTER_NOW", "PLACE_LIMIT") and res.get("plan"):
-        out["rec"] = journal.issue(res["plan"], now)
+        why_full = journal.side_reason(res["plan"]["side"], now)
+        if why_full:                                    # a good idea, but too many calls already lean the same way
+            res.update(action="NO_TRADE", headline="ON HOLD", when=why_full)
+            res["blockers"] = list(res.get("blockers") or []) + [why_full]
+        else:
+            out["rec"] = journal.issue(res["plan"], now)
     if out["rec"] is None:
         out["last"] = journal.latest_for(sym, tf)
     return out
+
+
+# ---- the market's state: banner + warning pop-up ------------------------------------
+@st.cache_data(ttl=90, show_spinner=False)
+def _market_now(minute_key: str):
+    """The Nifty's state, from the same two tests the advisor uses before it gives any call."""
+    now = pd.Timestamp(minute_key)
+    try:
+        bench = {k: fetch("NIFTY 50", k) for k in ("15m", "1d")}
+        ctx = AD.market_context(AD.completed(bench, now), "15m", now)
+    except Exception as exc:
+        return {"ok": False, "why": str(exc)[:120]}
+    ms = ctx.get("state")
+    if not ctx.get("available") or not ms:
+        return {"ok": False, "why": "Nifty data is not available right now."}
+    sess = ctx.get("session") or {}
+    return {"ok": True, "state": ms["state"], "label": ms["label"], "bad": bool(ms["bad"]), "reasons": list(ms["reasons"]),
+            "bias": ctx.get("label", ""), "session_note": sess.get("note", "")}
+
+
+def market_now(now: pd.Timestamp):
+    """None when the market is closed (nothing to warn about)."""
+    if not AD.session_open(now):
+        return None
+    return _market_now(f"{now:%Y-%m-%d %H:%M}")
+
+
+def market_banner(ms) -> None:
+    if not ms or not ms.get("ok"):
+        return
+    if ms["bad"]:
+        items = "".join(f"<li>{esc(r)}</li>" for r in ms["reasons"][:4])
+        md(f'<div class="ml-warnbox"><div class="t">⚠️ {esc(AD.AVOID_TEXT)}</div>'
+           f'<div style="font-size:.9rem;margin-top:.2rem">The Nifty is <b>{esc(ms["label"].lower())}</b> right now. New calls are '
+           "blocked while this lasts (only a stock trending strongly on its own can pass). Buying or selling in a market that is "
+           f"going nowhere keeps hitting stop-losses.</div><ul>{items}</ul></div>")
+    else:
+        extra = f" {ms['session_note']}" if ms.get("session_note") else ""
+        note(f"Market check: the Nifty is {ms['label'].lower()}.{extra}", "accent")
+
+
+def _warning_body(key: str, ms: dict) -> None:
+    st.markdown(f"### ⚠️ {AD.AVOID_TEXT}")
+    st.markdown(f"The Nifty is **{ms['label'].lower()}** right now.")
+    for r in ms["reasons"][:4]:
+        st.markdown("• " + r)
+    st.markdown("New calls are blocked while this lasts. If you already hold a call, keep its stop-loss exactly where it is "
+                "and do not add new trades by hand.")
+    if st.button("OK, I understand", type="primary", key="sw_ok"):
+        st.session_state["sw_ack"] = key
+        st.rerun()
+
+
+def market_warning(ms, now: pd.Timestamp) -> None:
+    """Pop-up when the market turns sideways / choppy. It comes back (at most 3 refreshes) until you tap OK; the red banner stays."""
+    ss = st.session_state
+    if not ms or not ms.get("ok") or not ms.get("bad"):
+        ss.pop("sw_ack", None)
+        ss.pop("sw_shown", None)
+        return
+    if not hasattr(st, "dialog"):
+        return
+    key = f"{now:%Y-%m-%d}|{ms['state']}"
+    if ss.get("sw_ack") == key:
+        return
+    n = (ss.get("sw_shown") or {}).get(key, 0)
+    if n >= 3:
+        return
+    ss["sw_shown"] = {key: n + 1}
+    try:
+        st.dialog("Market warning")(_warning_body)(key, ms)
+    except Exception:
+        pass                                            # another pop-up is open: the banner still shows the warning
+
+
+# ---- today's support / resistance from the open price ---------------------------------
+DL_TRIGGERS = {"When both lines on a side break (R2 / S2) - fewer redraws": "outer",
+               "As soon as the first line breaks (R1 / S1) - more redraws": "first"}
+
+
+def day_levels_for(raw, daily, tf: str, now: pd.Timestamp, sym: str, ns: str = "trade"):
+    if tf not in AD.INTRADAY or raw is None or len(raw) == 0:
+        return None
+    trig = DL_TRIGGERS.get(st.session_state.get(f"dl_trig_{ns}"), "outer")
+    try:
+        has_today = bool((raw.index.normalize() == now.normalize()).any())
+        past = now.weekday() >= 5 or (now.hour * 60 + now.minute) > 15 * 60 + 30
+        use_now = None if (past and not has_today) else now          # weekend / evening: show the last session
+        return DS.day_levels(raw, daily, tf, use_now, trigger=trig, is_index=_is_index(sym))
+    except Exception as exc:
+        return {"ok": False, "why": f"Day levels are unavailable right now ({exc}).", "sets": [], "events": []}
+
+
+def render_day_levels(dlv, sym: str, tf: str, now: pd.Timestamp, ns: str = "trade") -> None:
+    if tf not in AD.INTRADAY:
+        return
+    with st.expander("📐 Today's support & resistance - from the open price", expanded=True):
+        if not dlv or not dlv.get("ok"):
+            note((dlv or {}).get("why") or "Day levels are not available.")
+        else:
+            act, px = dlv["active"], dlv["price"]
+            n = len(dlv["sets"])
+            day_txt = f"{dlv['day']:%a %d %b}"
+            md(f'<div class="ml-note accent"><b>{esc(day_txt)}</b> · open <b>{inr(dlv["open"])}</b> · now '
+               f'<b>{inr(px)}</b> · {n} set{"s" if n != 1 else ""} of lines so far · lines run till the 3:30 PM close</div>')
+            rows = []
+            for cls, ln in [("rs", x) for x in reversed(act["R"])] + [("px", None)] + [("sp", x) for x in act["S"]]:
+                if ln is None:
+                    rows.append(f'<tr class="px"><td>▶</td><td>{inr(px)}</td><td></td><td colspan="2">price now</td></tr>')
+                else:
+                    dist = (ln["price"] / px - 1.0) * 100.0 if px else 0.0
+                    rows.append(f'<tr class="{cls}"><td>{esc(ln["label"])}</td><td>{inr(ln["price"])}</td><td>{dist:+.2f}%</td>'
+                                f'<td>{esc(ln["grade"])} {ln["strength"]:.0f}/100</td><td>{esc(ln["why"])}</td></tr>')
+            md('<div class="ml-scroll"><table class="ml-table"><thead><tr><th>Line</th><th>Price</th><th>From price</th>'
+               f'<th>Strength</th><th>Why it matters</th></tr></thead><tbody>{"".join(rows)}</tbody></table></div>')
+            pos = DS.position_text(act, px)
+            if pos:
+                st.markdown(f"**{pos}**")
+            st.caption(f"These lines were drawn from {inr(act['anchor'])} at {hm(act['start'])} ({act['reason'].lower()}). "
+                       "They stay until a candle CLOSES beyond them; then two new supports + two new resistances are drawn "
+                       "around the new price, the old lines fade on the chart, and everything is recorded below.")
+            st.markdown("**History of today's lines (newest first)**")
+            hist = []
+            for i, st_ in enumerate(dlv["sets"]):
+                live = i == n - 1
+                r_, s_ = st_["R"], st_["S"]
+                hist.append({"From": hm(st_["start"]), "Until": "close" if live else hm(st_["end"]), "Drawn because": st_["reason"],
+                             "R2": r_[1]["price"] if len(r_) > 1 else None, "R1": r_[0]["price"] if r_ else None,
+                             "S1": s_[0]["price"] if s_ else None, "S2": s_[1]["price"] if len(s_) > 1 else None,
+                             "Status": "ACTIVE" if live else f"faded - {st_['broken']} broken"})
+            html_table(pd.DataFrame(hist[::-1]))
+            for e in dlv["events"][::-1][:8]:
+                st.caption(f"{hm(e['time'])} · {e['text']}")
+        st.radio("Draw new lines", list(DL_TRIGGERS), key=f"dl_trig_{ns}",
+                 help="Lines are only ever moved after a candle has CLOSED beyond them, so a quick spike does not redraw them.")
 
 
 def render_instrument(now: pd.Timestamp) -> None:
@@ -879,9 +1159,12 @@ def render_instrument(now: pd.Timestamp) -> None:
         if nxt is not None and res["action"] in ("WAIT", "NO_TRADE", "AVOID"):
             st.caption(f"Next check: {hm(nxt)} - when the next {tf} candle closes. Decisions use closed candles only, so this "
                        "does not flicker.")
-    chart_block("trade", raw, show_tf, lines, atr, sym)
+    dlv = day_levels_for(raw, daily, show_tf, now, sym, "trade")
+    chart_block("trade", raw, show_tf, lines, atr, sym, dlv)
+    render_day_levels(dlv, sym, show_tf, now, "trade")
     if rec is not None:
-        st.caption("Purple = entry · red = stop-loss · green = targets. Nothing else is drawn on purpose.")
+        st.caption("Purple = entry · red = stop-loss · green = targets. Apart from today's thin support / resistance lines, "
+                   "nothing else is drawn on purpose.")
         fno_block(rec, sym)
         scorecard_view(rec.get("scorecard"), rec["score"], float(min_score))
     else:
@@ -894,6 +1177,35 @@ def render_instrument(now: pd.Timestamp) -> None:
 
 
 # ---- the Suggestion Box (right-hand side) ----------------------------------
+def _tfmt(ts, ref=None) -> str:
+    """'10:15 AM' - the date is added when it is not the day of `ref`."""
+    try:
+        t = pd.Timestamp(ts)
+    except Exception:
+        return "-"
+    if pd.isna(t):
+        return "-"
+    same = ref is None or pd.isna(pd.Timestamp(ref)) or pd.Timestamp(ref).date() == t.date()
+    return t.strftime("%I:%M %p").lstrip("0") if same else t.strftime("%d %b %I:%M %p").lstrip("0")
+
+
+def times_html(r: dict, now: pd.Timestamp) -> str:
+    """When it was suggested, when it was executed, when it closed - in one line."""
+    issued = r["issued_at"]
+    sug = f'Suggested <b>{esc(_tfmt(issued))}</b>'
+    filled = r.get("fill_price") is not None or r["state"] == "ACTIVE"
+    if r["state"] == "PENDING":
+        return (f'{sug} · <b>not executed yet</b> - waiting for price to reach {inr(r["entry"])} · valid till '
+                f'<b>{esc(_tfmt(r.get("expires_at"), issued))}</b>')
+    ex = f'executed <b>{esc(_tfmt(r.get("entry_time") or issued, issued))}</b> at {inr(r.get("fill_price") or r["entry"])}'
+    if r["state"] == "ACTIVE":
+        return f'{sug} · {ex} · running for <b>{esc(J.held_text(J.held_minutes(r, now)))}</b>'
+    if filled:
+        return (f'{sug} · {ex} · closed <b>{esc(_tfmt(r.get("exit_time"), issued))}</b> at {inr(r.get("exit_price"))} · '
+                f'held <b>{esc(J.held_text(J.held_minutes(r, now)))}</b>')
+    return f'{sug} · <b>never executed</b> ({esc(J.status_word(r).lower())}) · ended <b>{esc(_tfmt(r.get("exit_time"), issued))}</b>'
+
+
 def call_card(r: dict, now: pd.Timestamp) -> str:
     d = J.describe(r, now)
     buy = r["side"] == "long"
@@ -907,11 +1219,104 @@ def call_card(r: dict, now: pd.Timestamp) -> str:
         det = f'Running P&amp;L <b>{esc(money(pnl))}</b>'
     f = r.get("fno") or {}
     opt = (f'<div class="opt">F&amp;O: {esc(f.get("headline", ""))} · strike {esc(f.get("strike_text", ""))}</div>' if f else "")
-    return (f'<div class="ml-call"><div class="top"><span class="sym">{esc(r["symbol"])}</span>'
+    kind = ("act" if r["state"] == "ACTIVE" else "wait" if r["state"] == "PENDING"
+            else "" if r.get("fill_price") is not None else "skip")
+    return (f'<div class="ml-call {kind}"><div class="top"><span class="sym">{esc(r["symbol"])}</span>'
             f'<span class="ml-chip tf">{esc(r["tf"])}</span>{chip}<span class="ml-badge {esc(d["tone"])}">{esc(d["badge"])}</span></div>'
             f'<div class="lv">Entry <b>{inr(r["entry"])}</b> · SL <b>{inr(r["stop"])}</b> · T1 <b>{inr(r["t1"])}</b> · '
             f'T2 <b>{inr(r["t2"])}</b> · Qty {r["qty"]}</div>{opt}<div class="det {det_cls}">{det}</div>'
+            f'<div class="tm">{times_html(r, now)}</div>'
             f'<div class="foot">{esc(hm(r["issued_at"]))}</div></div>')
+
+
+def day_narrative(rep: dict) -> str:
+    s_, ex = rep["stats"], rep["exits"]
+    stops = ex.get("Stop-loss", 0)
+    targets = sum(v for k, v in ex.items() if k.startswith("Target"))
+    return (f"<b>{s_['suggestions']}</b> suggestion(s): {s_['buy_calls']} buy side, {s_['sell_calls']} sell side. "
+            f"<b>{s_['trades']}</b> executed - {stops} hit the stop-loss, {targets} reached a target, {rep['running']} still running. "
+            f"{rep['waiting']} waiting, {s_['not_entered']} never triggered. "
+            f"Closed trades {esc(money(rep['perf']['net'] if rep['perf']['trades'] else 0.0))} · running {esc(money(rep['open_pnl']))}.")
+
+
+def _sec(cls: str, title: str, n: int) -> None:
+    md(f'<div class="ml-sec {cls}">{esc(title)} <span class="n">{n}</span></div>')
+
+
+def _cards(items: list, now: pd.Timestamp, empty: str) -> None:
+    if not items:
+        md(f'<div class="ml-note">{esc(empty)}</div>')
+        return
+    for r in items:
+        md(call_card(r, now))
+
+
+def eod_notes(rep: dict) -> list:
+    """A few plain observations from the numbers - nothing that is not in them."""
+    out = []
+    s_, pf, ex = rep["stats"], rep["perf"], rep["exits"]
+    if s_["suggestions"] >= 3 and (s_["buy_calls"] == 0 or s_["sell_calls"] == 0):
+        word = "BUY" if s_["sell_calls"] == 0 else "SELL"
+        out.append(f"All {s_['suggestions']} suggestions were {word} side - together they were one bet on the market moving one way.")
+    stops = ex.get("Stop-loss", 0)
+    lim = int(journal.limits.get("day_stop", 0))
+    if lim and stops >= lim:
+        out.append(f"{stops} stop-losses hit - the daily safety stop ({lim}) blocks new calls after this point.")
+    elif stops >= 2 and pf["trades"] and stops / pf["trades"] >= 0.6:
+        out.append("Most closed trades ended at the stop-loss - this is what a choppy / sideways day looks like.")
+    if rep["avg_hold_min"] is not None and rep["avg_hold_min"] < 45 and pf["losses"] > pf["wins"]:
+        out.append(f"Trades lasted only {J.held_text(rep['avg_hold_min'])} on average - price reversed soon after entry.")
+    if pf["trades"] and pf["net"] < 0 and rep["open_pnl"] > abs(pf["net"]):
+        out.append("The running trades are in profit and currently cover the realised loss - that is not final until they close.")
+    return out
+
+
+def render_eod(rep: dict, sel, now: pd.Timestamp) -> None:
+    st_, pf = rep["stats"], rep["perf"]
+    live_day = sel == now.date() and AD.session_open(now)
+    title = f"📑 End-of-day report - {sel:%a %d %b}" + (" (so far - market still open)" if live_day else "")
+    with st.expander(title, expanded=(not live_day and st_["suggestions"] > 0)):
+        if st_["suggestions"] == 0:
+            note("No suggestions on this date, so there is nothing to report.")
+            return
+        pft = pf["profit_factor"]
+        pf_txt = ("no loss" if (pft is not None and math.isinf(pft)) else f"{pft:.2f}" if pft is not None else "-")
+        tiles([("Suggestions", f"{st_['suggestions']}", f"{st_['buy_calls']} buy · {st_['sell_calls']} sell side"),
+               ("Executed", f"{st_['trades']}", f"{st_['not_entered']} never triggered"),
+               ("Closed trades", f"{pf['trades']}", f"{pf['wins']} won · {pf['losses']} lost · {pf['flats']} flat"),
+               ("Win rate", f"{pf['win_rate']:.0f}%" if pf["win_rate"] is not None else "-", ""),
+               ("Net P&L (closed)", money(pf["net"]) if pf["trades"] else "₹0", "", "win" if pf["net"] > 0 else "loss" if pf["net"] < 0 else ""),
+               ("Running P&L", money(rep["open_pnl"]), f"{rep['running']} still running",
+                "win" if rep["open_pnl"] > 0 else "loss" if rep["open_pnl"] < 0 else ""),
+               ("Profit factor", pf_txt, "won ÷ lost"),
+               ("Expectancy", money(pf["expectancy"]) if pf["expectancy"] is not None else "-",
+                f"{pf['expectancy_r']:+.2f}R per trade" if pf["expectancy_r"] is not None else ""),
+               ("Average win / loss", (f"{money(pf['avg_win'])} / {money(pf['avg_loss'])}" if (pf["avg_win"] is not None and pf["avg_loss"] is not None) else "-"), ""),
+               ("Best / worst", (f"{money(pf['best'])} / {money(pf['worst'])}" if pf["best"] is not None else "-"), ""),
+               ("Max drawdown", f"-₹{pf['max_dd']:,.0f}" if pf["max_dd"] else "₹0", f"{pf['max_dd_pct']:.1f}% of capital" if pf.get("max_dd_pct") is not None else ""),
+               ("Total R", f"{rep['total_r']:+.2f}R", "sum of every trade's R"),
+               ("Average holding time", J.held_text(rep["avg_hold_min"]), "closed trades")])
+        if pf["trades"] == 0:
+            note("No trade has closed on this date yet, so win rate, profit factor and the other ratios are blank.")
+        elif pf["trades"] < 30:
+            st.caption(f"Only {pf['trades']} closed trade(s) - one day is far too few to judge the rules.")
+        for line in eod_notes(rep):
+            st.markdown("• " + line)
+        if rep["exits"]:
+            st.markdown("**How the trades ended**")
+            html_table(pd.DataFrame([{"Ended by": k, "Trades": v} for k, v in rep["exits"].items()]))
+        for key, label in (("by_side", "Side"), ("by_tf", "Timeframe"), ("by_hour", "Entry hour"), ("by_symbol", "Symbol")):
+            if rep[key]:
+                st.markdown(f"**By {label.lower()}**")
+                html_table(pd.DataFrame(rep[key]).rename(columns={"Group": label}))
+        st.markdown("**Every suggestion of the day**")
+        html_table(pd.DataFrame(rep["rows"]), max_rows=200)
+        b1, b2 = st.columns(2)
+        b1.download_button("⬇️ Report (text)", data=J.day_report_text(rep), file_name=f"market_lens_report_{sel:%Y-%m-%d}.txt",
+                           mime="text/plain", key="dl_eod_txt")
+        b2.download_button("⬇️ Trades (CSV)", data=pd.DataFrame(rep["rows"]).to_csv(index=False),
+                           file_name=f"market_lens_trades_{sel:%Y-%m-%d}.csv", mime="text/csv", key="dl_eod_csv")
+        st.caption("Brokerage, taxes and slippage are not deducted. P&L is for the stock / index itself, not for option premiums.")
 
 
 def render_box(now: pd.Timestamp) -> None:
@@ -924,7 +1329,8 @@ def render_box(now: pd.Timestamp) -> None:
         sel = sel[0] if sel else today
     if sel is None:
         sel = today
-    s = J.day_stats(recs, sel)
+    rep = J.day_report(recs, sel, float(capital), now)
+    s = rep["stats"]
     wr = f"{s['win_rate']:.0f}%" if s["win_rate"] is not None else "–"
     pl = s["realised"]
     tiles([("Suggestions", f"{s['suggestions']}", f"{s['buy_calls']} buy · {s['sell_calls']} sell side"),
@@ -932,8 +1338,6 @@ def render_box(now: pd.Timestamp) -> None:
            ("Profit / Loss", money(pl) if s["closed"] or s["running"] else "₹0",
             f"running {money(s['unrealised'])}" if s["running"] else "closed trades only", "win" if pl > 0 else "loss" if pl < 0 else ""),
            ("Win rate", wr, f"{s['wins']} won · {s['losses']} lost" + (f" · {s['flats']} flat" if s["flats"] else ""))])
-    if s["not_entered"]:
-        st.caption(f"{s['not_entered']} call(s) were never triggered (expired / cancelled) - not counted as trades.")
     b1, b2 = st.columns(2)
     if b1.button("🔄 Scan now", key="scan_now"):
         with st.spinner("Scanning the watch-list…"):
@@ -942,20 +1346,49 @@ def render_box(now: pd.Timestamp) -> None:
     b2.caption(f"Auto-scan: {', '.join(scanner.cfg['tfs'])} on {len(scanner.cfg['symbols'])} symbols"
                + (" · by the background job" if journal.job_alive() else "")
                + (" · market closed" if not AD.session_open(now) else ""))
-    with st.expander("📈 Overall performance - all days", expanded=True):
-        performance_view([r for r in recs if r.get("source", "live") == "live"], "live")
+
     rows = [r for r in recs if J.issued_date(r) == sel]
-    box = st.container(height=620)
-    with box:
+    with st.expander(f"📋 Summary of suggestions - {sel:%a %d %b}", expanded=True):
         if not rows:
             md('<div class="ml-note">No suggestions on this date. A call appears here only when every check passes - '
                "most of the day there is nothing to do, and that is fine.</div>")
-        for r in rows:
-            md(call_card(r, now))
+        else:
+            md(f'<div class="ml-note accent">{day_narrative(rep)}</div>')
+            cols = ["Suggested", "Symbol", "Side", "Status", "Executed", "Closed", "P&L (Rs)"]
+            html_table(pd.DataFrame(rep["rows"])[cols], max_rows=200)
+
+    def _k(r, key):
+        return str(r.get(key) or r.get("issued_at") or "")
+    active = sorted([r for r in rows if r["state"] == "ACTIVE"], key=lambda r: _k(r, "entry_time"), reverse=True)
+    waiting = sorted([r for r in rows if r["state"] == "PENDING"], key=lambda r: _k(r, "issued_at"), reverse=True)
+    closed = sorted([r for r in rows if r["state"] == "CLOSED" and r.get("fill_price") is not None],
+                    key=lambda r: _k(r, "exit_time"), reverse=True)
+    skipped = sorted([r for r in rows if r["state"] == "CLOSED" and r.get("fill_price") is None],
+                     key=lambda r: _k(r, "issued_at"), reverse=True)
+    box = st.container(height=620)
+    with box:
+        _sec("act", "🟢 Active trades (executed, running now)", len(active))
+        _cards(active, now, "No active trade.")
+        _sec("wait", "⏳ Waiting trades (order placed, not executed yet)", len(waiting))
+        _cards(waiting, now, "No waiting order.")
+        _sec("done", "✅ Closed trades", len(closed))
+        _cards(closed, now, "No closed trade yet.")
+        if skipped:
+            _sec("skip", "🚫 Never executed (expired / dropped)", len(skipped))
+            _cards(skipped, now, "")
+    render_eod(rep, sel, now)
+    with st.expander("📈 Overall performance - all days", expanded=False):
+        performance_view([r for r in recs if r.get("source", "live") == "live"], "live")
 
 
 def render_trade() -> None:
     now = J.ist_now()
+    ms = market_now(now)
+    market_banner(ms)
+    market_warning(ms, now)
+    if PO.phase(now)["key"] in ("preopen", "preopen2"):
+        note("The pre-open session is running. See the 🌅 Pre-open tab for the global cues, news and (when NSE answers) the pre-open "
+             "order book. New calls start only after 9:30 AM.", "accent")
     left, right = st.columns([1.75, 1], gap="large")
     with left:
         render_instrument(now)
@@ -996,7 +1429,9 @@ def render_analyze():
            ("Phase", res["phase"]["phase"].split(" (")[0], res["phase"]["sub"]),
            ("Volatility", res["volatility"]["regime"], f"ATR {inr(res['volatility']['atr_pct'])}% of price"),
            ("Timeframe alignment", f"{mtf['alignment_pct']:.0f}%" if E.isnum(mtf["alignment_pct"]) else "n/a", mtf["label"])])
-    chart_block("analyze", frames[primary], primary, [], None, sym)
+    dlv = day_levels_for(frames[primary], frames.get("1d"), primary, now, sym, "analyze")
+    chart_block("analyze", frames[primary], primary, [], None, sym, dlv)
+    render_day_levels(dlv, sym, primary, now, "analyze")
     st.subheader("Why this verdict")
     conf = res["confidence"]
     st.write(f"**Agreeing:** {', '.join(conf['agree']) or 'none'}")
@@ -1303,232 +1738,4 @@ def render_watchlist() -> None:
                 status = f"{'▲ BUY' if rec['side'] == 'long' else '▼ SELL'} {rec['tf']} · {dsc['badge']}"
             rows.append((s, price, day, wk, status))
     head = "<th>Symbol</th><th>Price</th><th>Today</th><th>1 week</th><th>Call</th>"
-    body = "".join(f"<tr><td><b>{esc(s)}</b></td><td>{esc(inr(p)) if p is not None else 'no data'}</td><td>{pct_html(d)}</td>"
-                   f"<td>{pct_html(w)}</td><td>{esc(stt)}</td></tr>" for s, p, d, w, stt in rows)
-    md(f'<div class="ml-scroll"><table class="ml-table"><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table></div>')
-    gone = st.multiselect("Remove from watchlist", wl, key="wl_remove")
-    if st.button("Remove selected", key="wl_rm", disabled=not gone):
-        journal.set_watchlist([s for s in wl if s not in gone])
-        st.rerun()
-    st.caption("A call appears in the Suggestion Box only when every check passes - a symbol with no call just means 'nothing to do'.")
-
-
-# --------------------------------------------------------------------------
-# tab 6 - Back-test (what would these rules have done over the last months?)
-# --------------------------------------------------------------------------
-BT_DEFAULT = ["RELIANCE", "HDFCBANK", "ICICIBANK", "INFY", "TCS", "SBIN", "ITC", "LT", "AXISBANK", "BHARTIARTL"]
-
-
-def _bt_done(res: dict) -> None:
-    bt_journal.replace_all(res["records"])
-    bt_journal.update_settings(last_run={
-        "finished": J.ist_now(), "params": res["params"], "evaluated": res["evaluated"], "steps": res["steps"],
-        "days": res["days"], "elapsed_s": res["elapsed_s"], "errors": res["errors"][:5], "coverage": res["coverage"],
-        "stopped": res["stopped"], "missing": res.get("missing", [])})
-
-
-def group_table(recs: list, key: str, label: str) -> pd.DataFrame:
-    groups: dict = {}
-    for r in recs:
-        groups.setdefault(r.get(key, "?"), []).append(r)
-    rows = []
-    for g, rs in groups.items():
-        p = J.performance(rs, float(capital))
-        if p["trades"] == 0:
-            continue
-        pf = p["profit_factor"]
-        rows.append({label: g, "Trades": p["trades"], "Win rate": f"{p['win_rate']:.0f}%",
-                     "Profit factor": "no loss" if (pf is not None and math.isinf(pf)) else (f"{pf:.2f}" if pf is not None else "–"),
-                     "Expectancy": money(p["expectancy"]), "Net P&L": money(p["net"]), "_n": p["net"]})
-    rows.sort(key=lambda d: d["_n"], reverse=True)
-    for d in rows:
-        d.pop("_n")
-    return pd.DataFrame(rows)
-
-
-def render_backtest() -> None:
-    md('<div class="ml-h">🧪 Back-test</div>')
-    st.caption("Replays the SAME rules the live scanner uses over past candles, one step at a time, using only candles that had "
-               "already closed at each moment (no peeking ahead). Calls and results are saved here separately from your live journal.")
-    running = bt_runner.running()
-    stat = dict(bt_runner.status)
-    with st.expander("⚙️ What to test", expanded=not running and not bt_journal.all()):
-        opts = list(dict.fromkeys(BT_DEFAULT + wl_list + FD.NIFTY50))
-        default = [s for s in (wl_list[:10] if wl_list else BT_DEFAULT) if s in opts]
-        syms = st.multiselect("Stocks", opts, default=default, key="bt_syms", disabled=running)
-        tfs = st.multiselect("Timeframes", ["1d", "1h", "15m", "5m"], default=["1h", "1d"], key="bt_tfs", disabled=running)
-        months = st.select_slider("How far back (months)", [1, 2, 3, 6], value=6, key="bt_months", disabled=running)
-        st.caption("Yahoo's free data: 1d goes back years, 1h about 2 years, but **15m and 5m only about 60 days**. So a 6-month "
-                   "test is complete for 1h and 1d; for 15m / 5m it covers only the last ~2 months. "
-                   "Time: about 1-2 minutes per stock for 1h + 1d (more with 15m / 5m). Keep the page open while it runs.")
-    c1, c2 = st.columns(2)
-    if c1.button("▶ Run back-test", type="primary", key="bt_run", disabled=running or not syms or not tfs):
-        params = {"symbols": list(syms), "tfs": list(tfs), "months": int(months), "capital": float(capital),
-                  "risk_pct": float(risk_pct), "min_score": float(min_score)}
-        if bt_runner.start(FD.history_many, params, _bt_done):
-            st.session_state["bt_was_running"] = True
-            st.rerun()
-    if c2.button("■ Stop", key="bt_stop", disabled=not running):
-        bt_runner.stop()
-    if running:
-        tot = stat.get("total") or 0
-        st.progress(min(1.0, (stat.get("done", 0) / tot)) if tot else 0.02)
-        st.caption(f"{stat.get('message', '')}" + (f" ({stat.get('done', 0)}/{tot} steps)" if tot else ""))
-    elif st.session_state.pop("bt_was_running", False):
-        st.rerun()                                    # finished: redraw the page with the results (and stop the 3-second refresh)
-    if stat.get("state") == "error":
-        note(f"The back-test failed: {stat.get('error')}", "warn")
-    recs = bt_journal.all()
-    last = bt_journal.get_settings().get("last_run") or {}
-    if not recs and not running:
-        note("No back-test saved yet. Choose stocks and tap Run back-test.")
-        return
-    if last:
-        pr = last.get("params", {})
-        st.caption(f"Last run: {J._ts(last.get('finished')):%d %b %Y %H:%M} · {pr.get('start')} → {pr.get('end')} · "
-                   f"{len(pr.get('symbols', []))} stocks · {', '.join(pr.get('tfs', []))} · {last.get('steps', 0):,} steps · "
-                   f"took {last.get('elapsed_s', 0):.0f}s" + (" · stopped early" if last.get("stopped") else ""))
-        cov = last.get("coverage") or {}
-        if cov:
-            st.caption("Candles actually available: " + "; ".join(f"{k}: {v['from']} → {v['to']}" for k, v in cov.items()))
-        if last.get("missing"):
-            st.caption("No Yahoo data for: " + ", ".join(last["missing"]))
-    if not recs:
-        return
-    performance_view(recs, "bt")
-    t1, t2 = group_table(recs, "tf", "Timeframe"), group_table(recs, "symbol", "Stock")
-    if len(t1):
-        st.markdown("**By timeframe**")
-        html_table(t1)
-    if len(t2):
-        st.markdown("**By stock**")
-        html_table(t2)
-    closed = [r for r in recs if r.get("state") == "CLOSED" and r.get("fill_price") is not None]
-    closed.sort(key=lambda r: r.get("issued_at") or "", reverse=True)
-    if closed:
-        with st.expander(f"All {len(closed)} finished trades (latest first)", expanded=False):
-            html_table(pd.DataFrame([{"Date": f"{J._ts(r['issued_at']):%d %b %H:%M}", "Stock": r["symbol"], "TF": r["tf"],
-                                      "Side": "BUY" if r["side"] == "long" else "SELL", "Entry": r["entry"], "Stop": r["stop"],
-                                      "Exit": r.get("exit_price"), "Result": (r.get("result") or "").title(),
-                                      "P&L": money(r.get("pnl_amount")),
-                                      "R": f"{r['r_multiple']:+.2f}" if r.get("r_multiple") is not None else "–"} for r in closed]), max_rows=200)
-            csv = pd.DataFrame([{"date": r["issued_at"], "symbol": r["symbol"], "tf": r["tf"], "side": r["side"], "entry": r["entry"],
-                                 "stop": r["stop"], "t1": r["t1"], "t2": r["t2"], "exit": r.get("exit_price"),
-                                 "result": r.get("result"), "pnl": r.get("pnl_amount"), "r": r.get("r_multiple")}
-                                for r in closed]).to_csv(index=False)
-            st.download_button("⬇️ Download trades (CSV)", data=csv, file_name="market_lens_backtest.csv", mime="text/csv", key="bt_csv")
-    note("How far to trust this: it is the rules run on Yahoo's free candles. No brokerage, taxes or slippage; today's Nifty 50 list "
-         "is used for the past (stocks that fell out are missing - this flatters results); entries assume you got the suggested "
-         "price. A good back-test does not promise future profit, and fewer than ~30 trades proves little. Use it to compare "
-         "settings and to see how bad a bad patch can get (max drawdown).", "accent")
-    if st.button("🗑️ Clear saved back-test…", key="bt_wipe"):
-        ask_erase("backtest")
-
-
-# --------------------------------------------------------------------------
-# tab 7 - guide
-# --------------------------------------------------------------------------
-def render_guide():
-    st.markdown(
-        """
-**How Market Lens works**
-1. Open the **Trade** tab, pick a symbol and a timeframe (5m / 15m / 1h for intraday, 1d for swing). 15m is the default everywhere.
-2. The big banner says **BUY SIDE** or **SELL SIDE** and *when*: **ENTER NOW**, **PLACE A LIMIT ORDER**, **WAIT**,
-   **NO TRADE**, or **Please avoid trading, Market is unpredictable** (sideways market).
-3. The plan shows **Entry, Stop-loss, Target 1, Target 2, Quantity and Max loss**. The chart draws only those four lines.
-4. Once a call is issued its levels are **locked** - they never move. It stays until the stop-loss or targets are hit, it
-   expires, or you drop it.
-5. Every call is written into the **Suggestion Box** with the time it came, and later updated with what happened.
-   Pick a date above the box to see that day's suggestions, trades, profit / loss and win-rate. Under it you also get the
-   overall **win rate, profit factor, expectancy and max drawdown**.
-
-**Moving the chart**
-Drag the chart to look at older candles, pinch (or scroll the mouse wheel) to zoom, or tap **1D / 1W / 1M** above it. Moving the
-chart only changes what you see - the call is decided from the data and is never changed by where the chart is. The round **➜**
-button on the chart's bottom-right corner takes you back to the live candles in one touch. On a phone, touch the page just outside
-the chart to scroll the page itself.
-
-**What is checked before any call (all of it, every time)**
-Market hours and data freshness · sideways market · the bigger timeframe's trend · Nifty's trend · this timeframe's
-trend · strength of the support / resistance zone · a confirming candle · volume · reward:risk (at least 1.5) ·
-stop distance · volatility · not chasing an extended move · your quantity. Anything failing = no call.
-Not checked: news, results dates, global cues, circuit / ban lists - look at those yourself.
-
-**Buy side / sell side and F&O**
-- BUY side = the price is expected to go up: buy the stock, or buy a **Call (CE)** in F&O.
-- SELL side = the price is expected to go down: sell the stock (intraday only in cash), or buy a **Put (PE)** in F&O.
-- The F&O card gives the strike to pick (at-the-money for fast intraday trades, one strike in-the-money for slower ones). Strike
-  gaps differ per stock and NSE revises them, so choose the nearest strike in your broker's option chain. Exit by the
-  **stock's** price levels. Keep the total premium within your max-loss amount. Only option **buying** is suggested.
-
-**How results are counted**
-Half the quantity is booked at Target 1; the stop for the rest moves to the entry; the rest exits at Target 2, back at the
-entry, or at the 3:15 PM square-off (intraday). If one candle touches both the stop and a target, the stop is assumed first.
-"ENTER NOW" calls are assumed filled at the suggested price. Brokerage, taxes and slippage are not deducted, and the P&L is for
-the stock itself (option premiums will move differently).
-- **Win rate** = winning trades ÷ finished trades · **Profit factor** = money won ÷ money lost (above 1 = profitable) ·
-  **Expectancy** = average profit or loss per trade · **Max drawdown** = the biggest fall from a profit peak.
-
-**Market and Watchlist**
-The **Market** tab shows Nifty 50, Bank Nifty, Financial Services, Midcap and the VIX, plus sector performance (today / 1 week /
-1 month / 3 months). The **Watchlist** tab keeps your own symbols (also ☆ on the Trade tab); they are scanned in the background and
-listed first in the symbol lists.
-
-**Back-test**
-The Back-test tab replays the same rules over the last 1-6 months of past candles and records every call it would have made, with
-the same win rate / profit factor / expectancy / drawdown numbers. Yahoo gives only ~60 days of 15m and 5m candles, so for 6 months
-use 1h and 1d. It is an estimate, not a promise.
-
-**BTST (buy near the close, sell next morning)**
-Around 3:00 PM IST open the BTST tab and tap Scan now. Read the Nifty trend line first, check the flags and the room to the next
-resistance, buy near the close with the stop in the plan, and exit next morning at the targets or by about 10:30 AM.
-
-**Saving your data (so a restart erases nothing)**
-Calls, watchlist and settings are saved to a private branch called `data` in your own GitHub repository once you add `GITHUB_TOKEN`
-and `GITHUB_REPO` in the Streamlit app's Secrets (Settings → "How to make the data permanent"). The status line at the top says
-**💾 saved** when it works and **⚠️ not permanent** when it does not.
-
-**Keep it running when the page is closed**
-A free Streamlit app sleeps when nobody opens it, so it cannot scan by itself. The file `.github/workflows/market-lens-scan.yml`
-makes GitHub run `scan_job.py` every 10 minutes on market days: it finds calls, records them and follows running calls to the
-target or stop-loss, then saves to the same `data` branch. Open the page any time and everything is already there. GitHub's timer can
-be a few minutes late, and Yahoo may sometimes refuse a GitHub server - the Settings panel shows when the job last ran.
-
-**Be careful with**
-- The rules are rule-based. Run the Back-test and paper-trade before using real money.
-- Yahoo data is free and can lag up to ~15 minutes. Always confirm the live price in your broker before ordering.
-- Gaps can jump over a stop-loss. Never risk money you cannot afford to lose.
-"""
-    )
-
-
-# --------------------------------------------------------------------------
-# page
-# --------------------------------------------------------------------------
-def in_fragment(fn, every=None) -> None:
-    """Run a tab inside a fragment so touching a chart or a button there does not redo the whole page."""
-    if hasattr(st, "fragment"):
-        (st.fragment(run_every=every)(fn) if every else st.fragment(fn))()
-    else:
-        fn()
-
-
-tab_t, tab_a, tab_b, tab_m, tab_w, tab_bt, tab_g = st.tabs(
-    ["🎯 Trade", "📊 Analyze", "🌙 BTST", "🏛️ Market", "⭐ Watchlist", "🧪 Back-test", "ℹ️ Guide"])
-with tab_t:
-    in_fragment(render_trade, 60 if live_mode else None)
-with tab_a:
-    in_fragment(render_analyze)
-with tab_b:
-    in_fragment(render_btst)
-with tab_m:
-    in_fragment(render_market)
-with tab_w:
-    in_fragment(render_watchlist)
-with tab_bt:
-    in_fragment(render_backtest, 3 if bt_runner.running() else None)
-with tab_g:
-    render_guide()
-
-md('<div class="ml-foot">Educational Purpose Only · Market Lens is not a SEBI-registered advisor · nothing here is financial or '
-   "trading advice · Stock and F&amp;O trading involve high risk.</div>")
+ 
