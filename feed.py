@@ -175,7 +175,9 @@ def history_many(symbols: List[str], tf: str) -> Dict[str, pd.DataFrame]:
     return out
 
 
-SCAN_SCOPES = {"both": "Nifty 50 + my watchlist", "nifty50": "Nifty 50 only", "watchlist": "My watchlist only"}
+SCAN_SCOPES = {"both": "Nifty, Bank Nifty, Nifty 50 stocks + my watchlist",
+               "nifty50": "Nifty, Bank Nifty + Nifty 50 stocks", "watchlist": "My watchlist only"}
+SCAN_INDICES = ["NIFTY 50", "BANK NIFTY"]          # index F&O: scanned first, on the index's own levels
 
 
 def scan_universe(scope, watchlist) -> List[str]:
@@ -183,11 +185,11 @@ def scan_universe(scope, watchlist) -> List[str]:
     wl = [str(s).strip().upper() for s in (watchlist or []) if str(s).strip()]
     scope = scope if scope in SCAN_SCOPES else "both"
     if scope == "nifty50":
-        base = list(NIFTY50)
+        base = SCAN_INDICES + list(NIFTY50)
     elif scope == "watchlist":
-        base = wl or list(NIFTY50)
+        base = wl or (SCAN_INDICES + list(NIFTY50))
     else:
-        base = list(NIFTY50) + wl
+        base = SCAN_INDICES + list(NIFTY50) + wl
     out, seen = [], set()
     for sym in base:
         if sym not in seen:
