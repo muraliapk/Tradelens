@@ -18,6 +18,7 @@ import sys
 import pandas as pd
 
 import advisor as AD
+import daystate as DS
 import feed
 import journal as J
 
@@ -54,6 +55,10 @@ def main() -> int:
     scanner.configure(enabled=bool(cfg.get("scan_on", True)), symbols=symbols, tfs=tfs or ["15m"],
                       capital=float(cfg.get("capital", 100000.0)), risk_pct=float(cfg.get("risk_pct", 1.0)),
                       min_score=float(cfg.get("min_score", AD.MIN_SCORE)))
+    journal.set_limits(max_open=cfg.get("max_open", J.MAX_OPEN), day_stop=cfg.get("day_stop", J.DAY_STOP_LIMIT),
+                       same_side=cfg.get("same_side", J.MAX_SAME_SIDE))
+    DS.set_level(cfg.get("filter_level", "balanced"))
+    AD.set_first_entry(cfg.get("first_entry", AD.DEFAULT_FIRST_ENTRY))
     journal.beat(push=False)                       # saved together with whatever this run finds
     if cfg.get("scan_on", True):
         out = scanner.scan_once(now)
