@@ -41,6 +41,8 @@ IST = timezone(timedelta(hours=5, minutes=30))
 T1_BOOK = 0.5                 # share of the position sold at Target 1
 COOLDOWN_BARS = 3             # bars to wait after a stop-loss before the same symbol/timeframe can be suggested again
 MAX_OPEN = 6                  # calls running at the same time, across all symbols
+DAY_STOP_LIMIT = 3            # stop-losses hit in one day, after which no new call is given that day (0 = off)
+MAX_SAME_SIDE = 4             # calls running on the same side (all buys / all sells are really ONE bet on the market)
 DAILY_HOLD_BARS = 15          # time-stop for daily-timeframe calls
 
 OPEN_STATES = ("PENDING", "ACTIVE")
@@ -435,6 +437,140 @@ def by_symbol(records: List[dict]) -> List[dict]:
 
 
 # --------------------------------------------------------------------------
+# summaries for one day: the table of suggestions, and the end-of-day report
+# --------------------------------------------------------------------------
+def _hhmm(t) -> str:
+    t = _ts(t)
+    return f"{t:%H:%M}" if t is not None else "-"
+
+
+def held_minutes(rec: dict, now=None) -> Optional[float]:
+    a = _ts(rec.get("entry_time"))
+    if a is None:
+        return None
+    b = _ts(rec.get("exit_time")) if rec.get("state") == "CLOSED" else (pd.Timestamp(now) if now is not None else ist_now())
+    if b is None:
+        return None
+    return max(0.0, (b - a).total_seconds() / 60.0)
+
+
+def held_text(mins: Optional[float]) -> str:
+    if mins is None:
+        return "-"
+    m = int(round(mins))
+    return f"{m} min" if m < 60 else f"{m // 60} h {m % 60:02d} min"
+
+
+def status_word(rec: dict) -> str:
+    st, oc = rec.get("state"), rec.get("outcome")
+    if st == "PENDING":
+        return "Waiting"
+    if st == "ACTIVE":
+        return "Active (T1 hit)" if rec.get("t1_hit") else "Active"
+    if rec.get("fill_price") is None:
+        return "Not triggered" if oc == "EXPIRED" else "Cancelled"
+    return {"TARGET2": "Target 2", "TARGET1_BE": "Target 1", "STOP": "Stop-loss", "SESSION_END": "Square-off",
+            "TIME_STOP": "Time limit"}.get(oc or "", "Closed")
+
+
+def trade_rows(records: List[dict], now=None) -> List[dict]:
+    """One row per suggestion: when it came, the levels, when it was executed, when it closed, and the result."""
+    now = pd.Timestamp(now) if now is not None else ist_now()
+    out = []
+    for r in sorted(records, key=lambda x: x.get("issued_at") or ""):
+        pnl = r["pnl_amount"] if r.get("state") == "CLOSED" else open_pnl(r)
+        closed = r.get("state") == "CLOSED"
+        out.append({
+            "Suggested": _hhmm(r.get("issued_at")), "Symbol": r["symbol"], "TF": r["tf"],
+            "Side": "BUY" if r["side"] == "long" else "SELL", "Entry": r["entry"], "Stop-loss": r["stop"],
+            "Target 1": r["t1"], "Target 2": r["t2"], "Qty": r["qty"], "Status": status_word(r),
+            "Executed": _hhmm(r.get("entry_time")) if r.get("fill_price") is not None else "-",
+            "Exec price": r.get("fill_price"),
+            "Closed": _hhmm(r.get("exit_time")) if (closed and r.get("fill_price") is not None) else "-",
+            "Exit price": r.get("exit_price") if closed else None,
+            "Held": held_text(held_minutes(r, now)) if r.get("fill_price") is not None else "-",
+            "P&L (Rs)": (round(float(pnl), 2) if pnl is not None and r.get("fill_price") is not None else None),
+            "R": r.get("r_multiple") if closed and r.get("fill_price") is not None else None,
+        })
+    return out
+
+
+def _grp(trades: List[dict], keyfn) -> List[dict]:
+    buckets: Dict[str, List[dict]] = {}
+    for r in trades:
+        buckets.setdefault(str(keyfn(r)), []).append(r)
+    rows = []
+    for k in sorted(buckets):
+        rs = buckets[k]
+        w = sum(1 for r in rs if r.get("result") == "WIN")
+        l = sum(1 for r in rs if r.get("result") == "LOSS")
+        rows.append({"Group": k, "Trades": len(rs), "Won": w, "Lost": l, "Win rate %": round(100.0 * w / len(rs), 1),
+                     "Net P&L (Rs)": round(float(sum(r["pnl_amount"] for r in rs)), 2)})
+    return rows
+
+
+def day_report(records: List[dict], day, capital: Optional[float] = None, now=None) -> dict:
+    """Everything for the end-of-day report of one date (suggestions issued on that date)."""
+    now = pd.Timestamp(now) if now is not None else ist_now()
+    rows = [r for r in records if issued_date(r) == day]
+    base = day_stats(records, day)
+    closed = [r for r in rows if r.get("state") == "CLOSED" and r.get("fill_price") is not None and r.get("pnl_amount") is not None]
+    perf = performance(closed, capital)
+    running = [r for r in rows if r.get("state") == "ACTIVE" and r.get("fill_price") is not None]
+    held = [held_minutes(r, now) for r in closed]
+    held = [h for h in held if h is not None]
+    exits: Dict[str, int] = {}
+    for r in closed:
+        key = status_word(r)
+        exits[key] = exits.get(key, 0) + 1
+    out = {
+        "day": day, "stats": base, "perf": perf, "rows": trade_rows(rows, now),
+        "open_pnl": float(sum(open_pnl(r) or 0.0 for r in running)), "running": len(running),
+        "waiting": sum(1 for r in rows if r.get("state") == "PENDING"),
+        "avg_hold_min": (float(np.mean(held)) if held else None),
+        "total_r": float(sum(float(r.get("r_multiple") or 0.0) for r in closed)),
+        "exits": exits,
+        "by_side": _grp(closed, lambda r: "BUY" if r["side"] == "long" else "SELL"),
+        "by_tf": _grp(closed, lambda r: r["tf"]),
+        "by_hour": _grp(closed, lambda r: f"{(_ts(r.get('entry_time')) or _ts(r['issued_at'])).hour:02d}:00 - "
+                                         f"{(_ts(r.get('entry_time')) or _ts(r['issued_at'])).hour:02d}:59"),
+        "by_symbol": _grp(closed, lambda r: r["symbol"]),
+        "best": (max(closed, key=lambda r: r["pnl_amount"]) if closed else None),
+        "worst": (min(closed, key=lambda r: r["pnl_amount"]) if closed else None),
+    }
+    return out
+
+
+def day_report_text(rep: dict) -> str:
+    """The same report as plain text, for copying or downloading."""
+    st, pf, day = rep["stats"], rep["perf"], rep["day"]
+
+    def m(x):
+        return "-" if x is None else f"Rs {x:,.0f}"
+    lines = [f"MARKET LENS - END OF DAY REPORT - {day:%A, %d %b %Y}", "=" * 56,
+             f"Suggestions {st['suggestions']} ({st['buy_calls']} buy side, {st['sell_calls']} sell side)",
+             f"Executed {st['trades']} | not triggered {st['not_entered']} | still waiting {rep['waiting']} | still running {rep['running']}",
+             f"Closed {pf['trades']}: won {pf['wins']}, lost {pf['losses']}, flat {pf['flats']}",
+             f"Win rate {'-' if pf['win_rate'] is None else format(pf['win_rate'], '.0f') + '%'}",
+             f"Net P&L (closed) {m(pf['net'])} | running P&L {m(rep['open_pnl'])}",
+             f"Gross profit {m(pf['gross_profit'])} | gross loss {m(pf['gross_loss'])}",
+             "Profit factor " + ("-" if pf["profit_factor"] is None else "n/a (no loss)" if pf["profit_factor"] == float("inf")
+                                 else f"{pf['profit_factor']:.2f}"),
+             f"Expectancy per trade {m(pf['expectancy'])}" + ("" if pf["expectancy_r"] is None else f" ({pf['expectancy_r']:+.2f} R)"),
+             f"Average win {m(pf['avg_win'])} | average loss {m(pf['avg_loss'])}",
+             f"Best trade {m(pf['best'])} | worst trade {m(pf['worst'])}",
+             f"Max drawdown {m(pf['max_dd'])}" + ("" if pf["max_dd_pct"] is None else f" ({pf['max_dd_pct']:.1f}% of capital)"),
+             f"Total R {rep['total_r']:+.2f} | average holding time {held_text(rep['avg_hold_min'])}",
+             "Exits: " + (", ".join(f"{k} {v}" for k, v in rep["exits"].items()) or "none"), "", "TRADES", "-" * 56]
+    for r in rep["rows"]:
+        lines.append(f"{r['Suggested']} {r['Symbol']} {r['TF']} {r['Side']} entry {r['Entry']:,.2f} SL {r['Stop-loss']:,.2f} "
+                     f"T1 {r['Target 1']:,.2f} | {r['Status']} | in {r['Executed']} out {r['Closed']} | "
+                     f"P&L {'-' if r['P&L (Rs)'] is None else format(r['P&L (Rs)'], ',.0f')}")
+    lines += ["", "Educational use only. Not investment advice."]
+    return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------
 # storage back-ends
 #   LocalStore  : a file next to the app. Free Streamlit apps lose it when they restart / redeploy.
 #   GithubStore : one file on a separate branch (default "data") of your own GitHub repo. Survives restarts, and the
@@ -651,6 +787,7 @@ class Journal:
         self._last_push = 0.0
         self._last_sync = 0.0
         self.last_remote_ok: Optional[str] = None
+        self.limits = {"max_open": MAX_OPEN, "day_stop": DAY_STOP_LIMIT, "same_side": MAX_SAME_SIDE}
         self._load_local()
         if self.remote is not None:
             self.sync(force=True)
@@ -855,6 +992,39 @@ class Journal:
             return json.loads(json.dumps(best)) if best else None
 
     # -- the rules that keep calls from piling up ---------------------------
+    def set_limits(self, **kw) -> None:
+        """max_open, day_stop (0 = off), same_side. Unknown or invalid values are ignored."""
+        for k, v in kw.items():
+            if k in self.limits:
+                try:
+                    self.limits[k] = max(0, int(v))
+                except (TypeError, ValueError):
+                    pass
+
+    def day_stops(self, now) -> int:
+        """Stop-losses that were hit on `now`'s date (entered calls only)."""
+        day = pd.Timestamp(now).date()
+        n = 0
+        with self._lock:
+            for r in self._recs.values():
+                if r.get("outcome") == "STOP" and r.get("fill_price") is not None:
+                    t = _ts(r.get("exit_time"))
+                    if t is not None and t.date() == day and t <= pd.Timestamp(now):
+                        n += 1
+        return n
+
+    def side_reason(self, side: str, now=None) -> Optional[str]:
+        cap = int(self.limits.get("same_side", 0))
+        if cap <= 0:
+            return None
+        with self._lock:
+            n = sum(1 for r in self._recs.values() if r["state"] in OPEN_STATES and r["side"] == side)
+        if n >= cap:
+            word = "buy" if side == "long" else "sell"
+            return (f"{n} {word}-side calls are already running - they all depend on the market going the same way, "
+                    f"so no more {word} calls until some finish.")
+        return None
+
     def block_reason(self, symbol: str, tf: str, now) -> Optional[str]:
         now = pd.Timestamp(now)
         cur = self.open_for(symbol)
@@ -868,8 +1038,15 @@ class Journal:
                 return f"Cooling off after a stop-loss on {symbol}: a new idea is allowed after {AD._hm(wait_until)}."
         with self._lock:
             n_open = sum(1 for r in self._recs.values() if r["state"] in OPEN_STATES)
-        if n_open >= MAX_OPEN:
-            return f"{MAX_OPEN} calls are already running - finish some before taking more."
+        cap = int(self.limits.get("max_open", MAX_OPEN))
+        if cap and n_open >= cap:
+            return f"{cap} calls are already running - finish some before taking more."
+        lim = int(self.limits.get("day_stop", 0))
+        if lim > 0:
+            stops = self.day_stops(now)
+            if stops >= lim:
+                return (f"Daily safety stop: {stops} stop-losses have already hit today. No new calls for the rest of the day - "
+                        "the market is not rewarding trades today.")
         return None
 
     # -- writes -------------------------------------------------------------
@@ -877,7 +1054,7 @@ class Journal:
         """Freeze a new call. Returns the record, or None if the rules say no (or it already exists)."""
         self.sync()
         with self._lock:
-            reason = self.block_reason(plan["symbol"], plan["tf"], now)
+            reason = self.block_reason(plan["symbol"], plan["tf"], now) or self.side_reason(plan["side"], now)
             if reason:
                 return None
             rec = make_record(plan, now)
@@ -1126,6 +1303,8 @@ class Scanner:
                             found.append(res)
                 found.sort(key=lambda r: (r["action"] == "ENTER_NOW", r["score"]), reverse=True)
                 for res in found:
+                    if self.journal.side_reason(res["plan"]["side"], now):
+                        continue
                     rec = self.journal.issue(res["plan"], now, self.source)
                     if rec is not None:
                         out["issued"].append(rec)
