@@ -20,6 +20,7 @@ from typing import Dict, List, Optional
 import numpy as np
 import pandas as pd
 
+import daystate as DS
 import engine as E
 import levels as LV
 
@@ -30,6 +31,7 @@ TRADE_TFS = ("5m", "15m", "1h", "1d")
 OPEN_T = (9, 15)
 CLOSE_T = (15, 30)
 FIRST_ENTRY = (9, 30)
+DEFAULT_FIRST_ENTRY = "10:15"        # the app / job apply this unless Settings says otherwise: the first hour is used to judge the day
 LAST_ENTRY = {"5m": (14, 45), "15m": (14, 45), "1h": (14, 15)}
 SQUARE_OFF = (15, 15)
 PENDING_BARS = {"5m": 12, "15m": 8, "1h": 4}          # how long a limit order stays valid
@@ -52,6 +54,17 @@ AVOID_TEXT = "Please avoid trading, Market is unpredictable"
 # --------------------------------------------------------------------------
 # clock helpers (all times are naive IST wall-clock, like the candles)
 # --------------------------------------------------------------------------
+def set_first_entry(text) -> None:
+    """'HH:MM' - no new intraday call before this time (between 9:30 and 11:00)."""
+    global FIRST_ENTRY
+    try:
+        h, m = [int(x) for x in str(text).split(":")[:2]]
+        if (9, 30) <= (h, m) <= (11, 0):
+            FIRST_ENTRY = (h, m)
+    except (ValueError, TypeError):
+        pass
+
+
 def _at(ts: pd.Timestamp, hm) -> pd.Timestamp:
     return ts.normalize() + pd.Timedelta(hours=hm[0], minutes=hm[1])
 
@@ -137,7 +150,7 @@ def _hm(ts) -> str:
 # market regime (sideways detector)
 # --------------------------------------------------------------------------
 def regime(df: Optional[pd.DataFrame]) -> dict:
-    """SIDEWAYS needs 3 of 5 'nothing is happening' signs and a weak ADX; strong ADX is never sideways."""
+    """SIDEWAYS needs 3 of 6 'nothing is happening' signs and a weak ADX; strong ADX is never sideways."""
     out = {"state": "UNKNOWN", "adx": NAN, "plus_di": NAN, "minus_di": NAN, "checks": [], "hits": 0,
            "note": "Not enough candles to judge."}
     if df is None or len(df) < 60:
@@ -154,27 +167,30 @@ def regime(df: Optional[pd.DataFrame]) -> dict:
     rng = float(df["High"].tail(30).max() - df["Low"].tail(30).min()) / an
     sgn = np.sign((c - e20).tail(21).to_numpy(dtype=float))
     crosses = int(np.sum(sgn[1:] * sgn[:-1] < 0))
+    path20 = float(np.abs(np.diff(c.tail(21).to_numpy(dtype=float))).sum())
+    eff20 = abs(float(c.iloc[-1] - c.iloc[-21])) / path20 if path20 > 0 else 0.0
     checks = [
         (f"Trend strength (ADX {adx_now:.0f}) is weak", adx_now < 20),
         ("The 20-EMA is almost flat", slope < 0.6),
         ("Price has barely moved over the last 20 candles", disp < 1.5),
         (f"Price keeps crossing its 20-EMA ({crosses} times)", crosses >= 4),
         ("Price is stuck in a tight 30-candle range", rng < 5.0),
+        (f"Price zig-zags: only {eff20 * 100:.0f}% of its travel over 20 candles was real progress", eff20 < 0.25),
     ]
     hits = sum(1 for _, ok in checks if ok)
     p_, m_ = _f(pdi.iloc[-1]), _f(mdi.iloc[-1])
     if hits >= 3 and adx_now < 25:
-        state, note = "SIDEWAYS", f"{hits} of 5 signs say the market is going nowhere."
+        state, note = "SIDEWAYS", f"{hits} of 6 signs say the market is going nowhere."
     elif adx_now >= 22:
         state = "TRENDING_UP" if p_ > m_ else "TRENDING_DOWN"
         note = f"ADX {adx_now:.0f}: a {'rising' if p_ > m_ else 'falling'} trend is in force."
     else:
-        state, note = "MIXED", f"ADX {adx_now:.0f}: no clear trend yet ({hits} of 5 sideways signs)."
+        state, note = "MIXED", f"ADX {adx_now:.0f}: no clear trend yet ({hits} of 6 sideways signs)."
     return {"state": state, "adx": adx_now, "plus_di": p_, "minus_di": m_, "checks": checks, "hits": hits, "note": note}
 
 
-def market_context(bdone: Optional[Dict[str, pd.DataFrame]], tf: str) -> dict:
-    out = {"available": False, "bias": NAN, "label": "n/a", "regime": None, "key": None}
+def market_context(bdone: Optional[Dict[str, pd.DataFrame]], tf: str, now=None) -> dict:
+    out = {"available": False, "bias": NAN, "label": "n/a", "regime": None, "key": None, "session": None, "state": None}
     if not bdone:
         return out
     key = MARKET_TF.get(tf, "1d")
@@ -190,22 +206,25 @@ def market_context(bdone: Optional[Dict[str, pd.DataFrame]], tf: str) -> dict:
         bias = 0.6 * s1["bias"] + 0.4 * s2["bias"]
     else:
         bias = (s1 or s2)["bias"]
+    reg = regime(bdone.get(key))
+    sess = DS.session_regime(bdone.get(key), key, now, bdone.get("1d")) if key in INTRADAY else None
     return {"available": True, "bias": float(bias), "label": E.dir_label(bias), "key": key,
-            "regime": regime(bdone.get(key))}
+            "regime": reg, "session": sess, "state": DS.market_state(reg, sess)}
 
 
 _MK_CACHE: dict = {}
 
 
-def _market_cached(bdone: Optional[Dict[str, pd.DataFrame]], tf: str) -> dict:
+def _market_cached(bdone: Optional[Dict[str, pd.DataFrame]], tf: str, now=None) -> dict:
     """market_context() depends only on the Nifty candles, which are the same for every symbol in one scan."""
     try:
-        key = (tf,) + tuple((k, len(v), v.index[-1]) for k, v in sorted((bdone or {}).items()))
+        day = pd.Timestamp(now).normalize() if now is not None else None
+        key = (tf, day) + tuple((k, len(v), v.index[-1]) for k, v in sorted((bdone or {}).items()))
     except Exception:
-        return market_context(bdone, tf)
+        return market_context(bdone, tf, now)
     hit = _MK_CACHE.get(key)
     if hit is None:
-        hit = market_context(bdone, tf)
+        hit = market_context(bdone, tf, now)
         if len(_MK_CACHE) > 64:
             _MK_CACHE.clear()
         _MK_CACHE[key] = hit
@@ -259,6 +278,32 @@ def fno_plan(symbol: str, side: str, entry: float, stop: float, t1: float, t2: f
             "full loss of the premium stays inside your limit. Lot size and premium: check your broker.",
         ],
     }
+
+
+def option_exits(side: str, entry: float, stop: float, t1: float, t2: float, lot_size: int, premium: float,
+                 strike_kind: str = "ATM", capital: float = 0.0, risk_pct: float = 1.0, delta: Optional[float] = None) -> dict:
+    """
+    A rough guide for the option you BUY, from the premium you see in your broker. The levels themselves are on the
+    index / stock; the premium only follows them roughly (delta ~0.5 at-the-money, ~0.6 one strike in-the-money).
+    Real premiums also move with time decay and volatility, so treat every number here as an estimate.
+    """
+    d = delta if delta else (0.5 if strike_kind.upper().startswith("ATM") else 0.6)
+    lot_size, premium = max(1, int(lot_size)), float(premium)
+    p_sl = max(0.05, premium - d * abs(entry - stop))
+    p_t1 = premium + d * abs(t1 - entry)
+    p_t2 = premium + d * abs(t2 - entry)
+    cost = premium * lot_size
+    loss_lot = (premium - p_sl) * lot_size
+    gain_t1 = (p_t1 - premium) * lot_size
+    gain_t2 = (p_t2 - premium) * lot_size
+    budget = capital * risk_pct / 100.0
+    lots_risk = int(budget // loss_lot) if loss_lot > 0 else 0
+    lots_cash = int(capital // cost) if cost > 0 and capital > 0 else 0
+    lots = max(0, min(lots_risk, lots_cash)) if capital > 0 else lots_risk
+    return {"delta": d, "premium": premium, "p_sl": p_sl, "p_t1": p_t1, "p_t2": p_t2, "cost_lot": cost,
+            "loss_lot": loss_lot, "gain_t1_lot": gain_t1, "gain_t2_lot": gain_t2, "budget": budget,
+            "lots_risk": lots_risk, "lots_cash": lots_cash, "lots": lots, "lot_size": lot_size,
+            "kind": "CALL (CE)" if side == "long" else "PUT (PE)"}
 
 
 # --------------------------------------------------------------------------
@@ -481,19 +526,27 @@ def _assess(s: dict, ctx: dict) -> dict:
         scored("Price-action confirmation", 6.0 * _clip((al_pa + 0.25) / 0.75, 0.0, 1.0), 15, "warn",
                "No confirming candle has closed at the level yet - the order is a pre-placed limit order.")
 
-    # volume
+    # volume (pressure) and volume-spread analysis (does the candle size agree with the volume?)
     vol = lv["volume"]
+    va = ctx.get("vsa") or {"available": False}
+    vsa_pts, vsa_note = 0.0, ""
+    if va.get("available"):
+        vsc = sign * va["score"]
+        gate("Volume vs spread", vsc > -35.0, f"Candle size and volume agree with this idea. {va['summary']}",
+             f"Volume and candle size do not back this {_side_words(s['side'])['verb']} idea: {va['summary']}", into="Volume")
+        vsa_pts = 3.0 * _clip(vsc / 50.0, -1.0, 1.0)
+        vsa_note = f" Spread check: {va['summary']}"
     if vol["available"]:
         vs = sign * vol["score"] / 100.0
         rv = vol.get("rvol", NAN)
-        pts = 15.0 * _clip((vs + 0.2) / 0.8, 0.0, 1.0)
+        pts = _clip(15.0 * _clip((vs + 0.2) / 0.8, 0.0, 1.0) + vsa_pts, 0.0, 15.0)
         note = f"{vol['label'].split(' (')[0]} (pressure {vol['score']:+.0f})"
         if math.isfinite(rv):
             note += f", last candle volume {rv:.1f}x its average"
             if rv < 0.6:
                 pts = max(0.0, pts - 3.0)
                 note += " - thin"
-        scored("Volume", pts, 15, _status(vs >= 0.25, vs > -0.1), note + ".")
+        scored("Volume", pts, 15, _status(vs >= 0.25 and vsa_pts >= -1.0, vs > -0.1), note + "." + vsa_note)
     else:
         rows.append(_row("Volume", "warn", "No volume data for this instrument (normal for an index) - not scored.", gate=False))
 
@@ -513,6 +566,9 @@ def _assess(s: dict, ctx: dict) -> dict:
 
     # sizing
     size = E.position_size(ctx["capital"], ctx["risk_pct"], entry_r, stop_r, ctx["vol_scale"])
+    if ctx["is_index"] and risk > 0:                  # an index has no shares: size it by risk, not by cash (it is traded as F&O)
+        units = int((ctx["capital"] * ctx["risk_pct"] / 100.0 * ctx["vol_scale"]) // risk)
+        size = {"qty": units, "risk_amount": units * risk, "value": units * entry_r, "capped": False}
     gate("Position size", size["qty"] >= 1,
          f"Quantity {size['qty']} keeps the loss near Rs {size['risk_amount']:,.0f}.",
          "Capital / risk settings are too small for even 1 share at this stop distance.")
@@ -554,6 +610,12 @@ def evaluate(symbol: str, tf: str, raw: Dict[str, pd.DataFrame], bench_raw: Opti
             res.update(action="AVOID", headline="AVOID TRADING", when=AVOID_TEXT + ".", regime=quick)
             res["blockers"] = [quick["note"]]
             return res
+        if tf in INTRADAY:
+            qs = DS.session_regime(df, tf, now, done.get("1d"))
+            if qs["state"] == "CHOPPY":
+                res.update(action="AVOID", headline="AVOID TRADING", when=AVOID_TEXT + ".", regime=quick, session=qs)
+                res["blockers"] = [qs["note"]]
+                return res
 
     # ---- engine + levels (completed candles only) ---------------------------
     try:
@@ -577,10 +639,11 @@ def evaluate(symbol: str, tf: str, raw: Dict[str, pd.DataFrame], bench_raw: Opti
         snap = E.tf_snapshot(done.get(k)) if k in done else None
         if snap:
             htf[k] = snap
-    mk = _market_cached(bdone, tf)
+    mk = _market_cached(bdone, tf, now)
     own_reg = regime(df)
+    own_sess = DS.session_regime(df, tf, now, done.get("1d")) if tf in INTRADAY else None
     mkt_reg = mk["regime"] if mk.get("available") else None
-    res.update(regime=own_reg, market=mk)
+    res.update(regime=own_reg, market=mk, session=own_sess, market_state=mk.get("state"))
 
     # ---- hard gates that apply before any setup is looked at ----------------
     pre_rows, pre_block = [], []
@@ -594,7 +657,8 @@ def evaluate(symbol: str, tf: str, raw: Dict[str, pd.DataFrame], bench_raw: Opti
         pre_rows.append(_row("Market hours", "fail", msg, gate=True))
     elif intraday and now < _at(now, FIRST_ENTRY):
         pre_state = "EARLY"
-        msg = "The first 15 minutes are noisy - new ideas start at 9:30 AM."
+        msg = (f"The first minutes are noisy and the day cannot be judged yet - new ideas start at "
+               f"{_hm(_at(now, FIRST_ENTRY))}.")
         pre_rows.append(_row("Market hours", "fail", msg, gate=True))
     elif intraday and now > _at(now, LAST_ENTRY[tf]):
         pre_state = "LATE"
@@ -618,21 +682,31 @@ def evaluate(symbol: str, tf: str, raw: Dict[str, pd.DataFrame], bench_raw: Opti
                                  "Candles are current. Yahoo can lag up to ~15 min - confirm the live price in your broker.",
                                  gate=True))
 
-    # market regime (the "unpredictable market" caution)
+    # market regime (the "unpredictable market" caution): a weak trend OR a zig-zag day, on the stock or on the Nifty
     sideways_own = own_reg["state"] == "SIDEWAYS"
-    sideways_mkt = (mkt_reg is not None and mkt_reg["state"] == "SIDEWAYS" and not is_index)
+    choppy_own = bool(own_sess and own_sess["state"] == "CHOPPY")
+    mkt_state = mk.get("state") if mk.get("available") else None
+    mkt_bad = bool(mkt_state and mkt_state["bad"] and not is_index)
+    choppy_mkt = bool(mkt_bad and mkt_state["state"] == "CHOPPY")
     strong_own = own_reg["state"] in ("TRENDING_UP", "TRENDING_DOWN") and own_reg["adx"] >= 25
-    avoid = sideways_own or (sideways_mkt and not strong_own)
+    if choppy_mkt:                                   # on a zig-zag Nifty day only an exceptionally clean stock gets through
+        strong_own = bool(strong_own and own_reg["adx"] >= 30 and own_sess and own_sess["state"] == "TRENDING")
+    avoid = sideways_own or choppy_own or (mkt_bad and not strong_own)
     if avoid:
-        who = "This instrument is" if sideways_own else "The Nifty is"
-        reg = own_reg if sideways_own else mkt_reg
-        pre_rows.append(_row("Market regime", "fail",
-                             f"{who} moving sideways - {reg['note']} Breakouts keep failing in this kind of market.",
-                             gate=True))
+        why = []
+        if sideways_own:
+            why.append(f"This instrument is moving sideways - {own_reg['note']}")
+        if choppy_own:
+            why.append(f"This instrument is zig-zagging today - {own_sess['note']}")
+        if mkt_bad and not (sideways_own or choppy_own):
+            why.append(f"The Nifty is {mkt_state['label'].lower()} today - " + (mkt_state["reasons"][0] if mkt_state["reasons"] else ""))
+            why.append("Stock calls are paused while the Nifty is like this, unless the stock itself is in a strong, clean trend.")
+        pre_rows.append(_row("Market regime", "fail", " ".join(why) + " Breakouts keep failing in this kind of market.", gate=True))
     else:
         pre_rows.append(_row("Market regime", "pass",
                              f"Not sideways: {own_reg['note']}"
-                             + (f" Nifty: {mkt_reg['note']}" if mkt_reg is not None else ""), gate=True))
+                             + (f" Today: {own_sess['note']}" if own_sess and own_sess["state"] not in ("EARLY", "UNKNOWN") else "")
+                             + (f" Nifty: {mkt_state['label']}." if mkt_state else ""), gate=True))
     if block_reason:
         pre_rows.append(_row("Existing calls", "fail", block_reason, gate=True))
 
@@ -662,7 +736,7 @@ def evaluate(symbol: str, tf: str, raw: Dict[str, pd.DataFrame], bench_raw: Opti
     ema20 = float(E.ema(df["Close"], 20).iloc[-1])
     ctx = {"lv": lv, "live": live, "atr": atr, "tf": tf, "ema20": ema20, "htf": htf, "market": mk,
            "is_index": is_index, "eng_bias": eng_bias, "eng_label": eng_label, "vol_regime": vol_regime,
-           "vol_scale": vol_scale, "capital": capital, "risk_pct": risk_pct}
+           "vol_scale": vol_scale, "capital": capital, "risk_pct": risk_pct, "vsa": DS.vsa(df)}
     assessed = []
     for s in lv["setups"]:
         if s["kind"] in ("breakout", "breakdown"):          # unconfirmed: only worth a "wait for the close" note
