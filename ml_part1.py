@@ -27,6 +27,7 @@ import yfinance as yf
 
 import advisor as AD
 import backtest as BT
+import btst as BTS
 import daystate as DS
 import engine as E
 import feed as FD
@@ -182,6 +183,15 @@ table.ml-table tr.old td { opacity:.55; }
 .ml-warnbox { border:2px solid $ROSE; background:rgba(242,139,130,.12); border-radius:12px; padding:.7rem .9rem; margin:.4rem 0 .8rem 0; }
 .ml-warnbox .t { font-weight:900; font-size:1.05rem; }
 .ml-warnbox ul { margin:.3rem 0 0 0; padding-left:1.1rem; font-size:.88rem; }
+.ml-fno { margin-top:.55rem; font-size:1.3rem; font-weight:900; line-height:1.25; }
+.ml-fno span { font-size:.85rem; font-weight:600; opacity:.85; }
+.ml-idx { display:grid; grid-template-columns:repeat(auto-fit,minmax(250px,1fr)); gap:.6rem; margin:.3rem 0 .8rem 0; }
+.ml-idx .c { background:$GREEN_UP; border:1px solid rgba(232,220,196,.2); border-radius:12px; padding:.6rem .8rem; }
+.ml-idx .c.buy { border-left:5px solid $MINT; } .ml-idx .c.sell { border-left:5px solid $ROSE; } .ml-idx .c.avoid { border-left:5px solid $MUTED; }
+.ml-idx .n { font-weight:800; } .ml-idx .p { color:$MUTED; font-size:.84rem; }
+.ml-idx .w { font-weight:800; margin-top:.15rem; } .ml-idx .d { font-size:.84rem; margin-top:.15rem; line-height:1.4; }
+.ml-idx .f { font-weight:900; margin-top:.25rem; }
+.ml-pass { color:$MINT; font-weight:800; } .ml-warn { color:#E9C46A; font-weight:800; } .ml-fail { color:$ROSE; font-weight:800; }
 </style>
 """)
 
@@ -509,7 +519,7 @@ def chart_block(ns: str, df: pd.DataFrame, tf: str, lines, atr, sym: str, dlv=No
     st.caption("Drag to move the chart · pinch or scroll to zoom · the round ➜ button (bottom-right) returns to live. "
                "Moving the chart never changes a call."
                + (" Thin dash-dot lines = today's 2 supports (green) and 2 resistances (red) drawn from the open price; faded lines "
-                  "were broken earlier (listed in the box below)." if (dlv and dlv.get("ok")) else "")
+                  "were broken earlier (listed under 'Today\'s support and resistance lines')." if (dlv and dlv.get("ok")) else "")
                + (f" {wnote}" if wnote else ""))
 
 ML_DONE.append(1)        # end of part 1 - if this line is missing, the file was cut off while copying
