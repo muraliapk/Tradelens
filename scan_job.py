@@ -54,7 +54,9 @@ def main() -> int:
     scanner = J.Scanner(journal, feed.fetch, feed.prefetch)
     scanner.configure(enabled=bool(cfg.get("scan_on", True)), symbols=symbols, tfs=tfs or ["15m"],
                       capital=float(cfg.get("capital", 100000.0)), risk_pct=float(cfg.get("risk_pct", 1.0)),
-                      min_score=float(cfg.get("min_score", AD.MIN_SCORE)))
+                      min_score=float(cfg.get("min_score", AD.MIN_SCORE)),
+                      btst_on=bool(cfg.get("btst_on", True)), btst_score=float(cfg.get("threshold", 70)),
+                      btst_cost=float(cfg.get("cost_pct", 0.25)), btst_max=int(cfg.get("btst_max", 3)))
     journal.set_limits(max_open=cfg.get("max_open", J.MAX_OPEN), day_stop=cfg.get("day_stop", J.DAY_STOP_LIMIT),
                        same_side=cfg.get("same_side", J.MAX_SAME_SIDE))
     DS.set_level(cfg.get("filter_level", "balanced"))
@@ -67,6 +69,8 @@ def main() -> int:
         for r in out["issued"]:
             print(f"  NEW  {r['symbol']} {r['tf']} {r['side_text']} entry {r['entry']:.2f} stop {r['stop']:.2f} "
                   f"T1 {r['t1']:.2f} T2 {r['t2']:.2f} (score {r['score']:.0f})")
+        if out.get("btst"):
+            print(f"  BTST check (3:15-3:30 PM): {out['btst']['scanned']} symbols, {out['btst']['passed']} passed every check")
         for e in out["errors"][:5]:
             print("  note:", e)
         if out["scanned"] == 0 and AD.session_open(now) and symbols:
