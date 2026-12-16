@@ -36,6 +36,7 @@ import numpy as np
 import pandas as pd
 
 import advisor as AD
+import btst as BT
 
 IST = timezone(timedelta(hours=5, minutes=30))
 T1_BOOK = 0.5                 # share of the position sold at Target 1
@@ -122,6 +123,20 @@ def make_record(plan: dict, now) -> dict:
         "last_price": float(plan["issued_price"]), "last_seen": None, "cursor": None, "updated_at": _iso(now),
         "source": "live", "rev": 1, "created_at": _iso(ist_now()),
     }
+    return jsonable(rec)
+
+
+def make_btst_record(plan: dict, now) -> dict:
+    """A BTST call: bought at the close price (3:15 - 3:30 PM), followed through the next trading morning."""
+    now = pd.Timestamp(now)
+    rec = make_record(dict(plan, entry_mode="market"), now)
+    day = BT.next_trading_day(now)
+    cut = day + pd.Timedelta(hours=BT.EXIT_HM[0], minutes=BT.EXIT_HM[1])
+    rec.update(
+        id=f"{now:%Y%m%d}-{_slug(plan['symbol'])}-BTST-{'L' if plan['side'] == 'long' else 'S'}",
+        kind="btst", tf="15m", entry_mode="market", first_bar=_iso(day), expires_at=_iso(cut), exit_by=_iso(cut),
+        label=plan.get("label") or "BTST", anchor_time=_iso(now.normalize() + pd.Timedelta(hours=15, minutes=15)),
+    )
     return jsonable(rec)
 
 
@@ -229,10 +244,66 @@ def _step(rec: dict, ts: pd.Timestamp, row, done: bool) -> bool:
     return False
 
 
+def _btst_step(rec: dict, ts: pd.Timestamp, row, done: bool) -> bool:
+    """One 15-minute candle of the NEXT morning applied to a BTST call. True when the call has just finished."""
+    sg = _sign(rec)
+    o, h, l, c = (float(row[k]) for k in ("Open", "High", "Low", "Close"))
+    stop, t1, t2 = rec["stop"], rec["t1"], rec["t2"]
+    cut = ts.normalize() + pd.Timedelta(hours=BT.EXIT_HM[0], minutes=BT.EXIT_HM[1])
+    if ts >= cut:                                                   # the candle that ends the morning is missing: leave at its open
+        return _close(rec, "TIME_STOP", o, ts)
+    if rec["t1_hit"]:
+        if rec.get("t1_bar") != _iso(ts):
+            fill = rec["fill_price"]
+            if (sg > 0 and l <= fill) or (sg < 0 and h >= fill):
+                return _close(rec, "TARGET1_BE", fill, ts)
+            if (sg > 0 and h >= t2) or (sg < 0 and l <= t2):
+                return _close(rec, "TARGET2", t2, ts)
+    else:
+        if (sg > 0 and l <= stop) or (sg < 0 and h >= stop):
+            gap = (sg > 0 and o < stop) or (sg < 0 and o > stop)    # a gap through the stop fills at the open, not at the stop
+            return _close(rec, "STOP", o if gap else stop, ts)
+        if (sg > 0 and h >= t1) or (sg < 0 and l <= t1):
+            rec.update(t1_hit=True, t1_time=_iso(ts), t1_bar=_iso(ts))
+    if done and ts + pd.Timedelta(minutes=15) >= cut:
+        return _close(rec, "TIME_STOP", c, cut)
+    return False
+
+
+def track_btst(rec: dict, bars: Optional[pd.DataFrame], now) -> dict:
+    if rec["state"] == "CLOSED":
+        return rec
+    now = pd.Timestamp(now)
+    if bars is not None and len(bars):
+        first, cursor = _ts(rec["first_bar"]), _ts(rec.get("cursor"))
+        for ts, row in bars.iterrows():
+            ts = pd.Timestamp(ts)
+            if first is not None and ts < first:
+                continue
+            if cursor is not None and ts <= cursor:
+                continue
+            done = AD.bar_end(ts, "15m") <= now
+            rec["last_price"] = float(row["Close"])
+            rec["last_seen"] = _iso(ts)
+            finished = _btst_step(rec, ts, row, done)
+            if done:
+                rec["cursor"] = _iso(ts)
+                rec["bars_held"] = int(rec.get("bars_held", 0)) + 1
+            if finished:
+                break
+    issued = _ts(rec.get("issued_at")) or now
+    if rec["state"] == "ACTIVE" and now - issued > pd.Timedelta(days=5):     # no candles for days (holiday run / data gap): stop following
+        _close(rec, "TIME_STOP", rec.get("last_price") or rec["fill_price"], now)
+    rec["updated_at"] = _iso(now)
+    return rec
+
+
 def track(rec: dict, bars: Optional[pd.DataFrame], now) -> dict:
     """Advance a call with the latest candles (the last one may still be forming). Safe to call repeatedly."""
     if rec["state"] == "CLOSED":
         return rec
+    if rec.get("kind") == "btst":
+        return track_btst(rec, bars, now)
     now = pd.Timestamp(now)
     tf = rec["tf"]
     if bars is not None and len(bars):
@@ -276,12 +347,38 @@ def track(rec: dict, bars: Optional[pd.DataFrame], now) -> dict:
     return rec
 
 
+def _describe_btst(rec: dict, now: pd.Timestamp) -> dict:
+    st, oc = rec["state"], rec.get("outcome")
+    side = rec["side_text"]
+    cut = _ts(rec.get("exit_by"))
+    by = f"{cut:%a %d %b} {cut.hour % 12 or 12}:{cut.minute:02d} {'AM' if cut.hour < 12 else 'PM'}" if cut is not None else "10:30 AM tomorrow"
+    if st == "ACTIVE":
+        pnl = open_pnl(rec)
+        if rec["t1_hit"]:
+            return {"badge": "TARGET 1 HIT - RUNNING", "tone": "win", "side": side, "window_open": False,
+                    "detail": f"Half booked at {rec['t1']:,.2f}; the rest is protected at the entry price. Exit by {by}. Running P&L Rs {pnl:,.0f}."}
+        if rec.get("last_seen") and _ts(rec["last_seen"]).normalize() > (_ts(rec["issued_at"]) or now).normalize():
+            return {"badge": "MORNING TRADE", "tone": "info", "side": side, "window_open": False,
+                    "detail": f"Bought at {rec['fill_price']:,.2f}. Exit by {by} or at the stop / targets. Running P&L Rs {pnl:,.0f}."}
+        return {"badge": "HOLDING OVERNIGHT", "tone": "info", "side": side, "window_open": False,
+                "detail": f"Bought at the close, {rec['fill_price']:,.2f}. Exit by {by}, or earlier at the stop-loss / targets."}
+    if oc == "TIME_STOP":
+        tone = "win" if (rec.get("pnl_amount") or 0) > 0 else "loss" if (rec.get("pnl_amount") or 0) < 0 else "neutral"
+        return {"badge": "MORNING EXIT", "tone": tone, "side": side, "window_open": False,
+                "detail": f"Closed at the morning exit, {rec['exit_price']:,.2f}. Net Rs {rec['pnl_amount']:,.0f}."}
+    out = describe(dict(rec, kind="setup"), now)
+    out["window_open"] = False
+    return out
+
+
 def describe(rec: dict, now=None) -> dict:
     """Plain-language status for the UI: badge text, tone, detail line, and whether the entry window is open."""
     now = pd.Timestamp(now) if now is not None else ist_now()
     st, oc = rec["state"], rec.get("outcome")
     side = rec["side_text"]
     window = False
+    if rec.get("kind") == "btst":
+        return _describe_btst(rec, now)
     if st == "PENDING":
         badge, tone = "WAITING FOR ENTRY", "wait"
         detail = (f"{'Buy' if rec['side'] == 'long' else 'Sell'} limit order at {rec['entry']:,.2f} - "
@@ -466,9 +563,13 @@ def status_word(rec: dict) -> str:
     if st == "PENDING":
         return "Waiting"
     if st == "ACTIVE":
+        if rec.get("kind") == "btst" and not rec.get("t1_hit"):
+            return "Holding overnight"
         return "Active (T1 hit)" if rec.get("t1_hit") else "Active"
     if rec.get("fill_price") is None:
         return "Not triggered" if oc == "EXPIRED" else "Cancelled"
+    if rec.get("kind") == "btst" and oc == "TIME_STOP":
+        return "Morning exit"
     return {"TARGET2": "Target 2", "TARGET1_BE": "Target 1", "STOP": "Stop-loss", "SESSION_END": "Square-off",
             "TIME_STOP": "Time limit"}.get(oc or "", "Closed")
 
@@ -977,10 +1078,45 @@ class Journal:
         return recs
 
     def open_for(self, symbol: str) -> Optional[dict]:
+        """The running INTRADAY call for this symbol (an overnight BTST call has its own tab and does not lock the Trade tab)."""
         for r in self.open_records():
-            if r["symbol"].upper() == symbol.upper():
+            if r["symbol"].upper() == symbol.upper() and r.get("kind") != "btst":
                 return r
         return None
+
+    def btst_records(self) -> List[dict]:
+        self.sync()
+        with self._lock:
+            recs = [json.loads(json.dumps(r)) for r in self._recs.values() if r.get("kind") == "btst"]
+        recs.sort(key=lambda r: r["issued_at"], reverse=True)
+        return recs
+
+    def intraday_records(self) -> List[dict]:
+        return [r for r in self.all() if r.get("kind") != "btst"]
+
+    def issue_btst(self, plan: dict, now, cap: int = BT.MAX_PER_DAY, source: str = "live") -> Optional[dict]:
+        """Freeze a BTST call. None if today's quota is used, the same call exists, or the symbol is already held overnight."""
+        self.sync()
+        now = pd.Timestamp(now)
+        with self._lock:
+            rec = make_btst_record(plan, now)
+            rec["source"] = source
+            today = [r for r in self._recs.values() if r.get("kind") == "btst" and _ts(r.get("issued_at")) is not None
+                     and _ts(r["issued_at"]).date() == now.date()]
+            if cap and len(today) >= cap:
+                return None
+            if rec["id"] in self._recs:
+                return None
+            if any(r["symbol"] == rec["symbol"] for r in today):                    # one call per symbol per day, either side
+                return None
+            if any(r.get("kind") == "btst" and r["symbol"] == rec["symbol"] and r["state"] in OPEN_STATES
+                   for r in self._recs.values()):
+                return None
+            self._recs[rec["id"]] = rec
+            self._save()
+            out = json.loads(json.dumps(rec))
+        self._after_change(True)
+        return out
 
     def latest_for(self, symbol: str, tf: str) -> Optional[dict]:
         self.sync()
@@ -1001,12 +1137,14 @@ class Journal:
                 except (TypeError, ValueError):
                     pass
 
-    def day_stops(self, now) -> int:
-        """Stop-losses that were hit on `now`'s date (entered calls only)."""
+    def day_stops(self, now, side: Optional[str] = None) -> int:
+        """Stop-losses that were hit on `now`'s date (entered intraday calls only; overnight BTST calls are not counted)."""
         day = pd.Timestamp(now).date()
         n = 0
         with self._lock:
             for r in self._recs.values():
+                if r.get("kind") == "btst" or (side and r.get("side") != side):
+                    continue
                 if r.get("outcome") == "STOP" and r.get("fill_price") is not None:
                     t = _ts(r.get("exit_time"))
                     if t is not None and t.date() == day and t <= pd.Timestamp(now):
@@ -1014,13 +1152,21 @@ class Journal:
         return n
 
     def side_reason(self, side: str, now=None) -> Optional[str]:
+        """Why NO MORE calls on this side: too many already running, or this side keeps hitting its stop today.
+        The safety stop is per side - buys failing says nothing against a sell idea on a falling day (and the reverse)."""
+        word = "buy" if side == "long" else "sell"
+        lim = int(self.limits.get("day_stop", 0))
+        if lim > 0 and now is not None:
+            n = self.day_stops(now, side)
+            if n >= lim:
+                return (f"Safety stop for {word} calls: {n} {word}-side stop-losses already hit today - the market is not "
+                        f"rewarding {word}ing today. Calls on the other side are still allowed.")
         cap = int(self.limits.get("same_side", 0))
         if cap <= 0:
             return None
         with self._lock:
-            n = sum(1 for r in self._recs.values() if r["state"] in OPEN_STATES and r["side"] == side)
+            n = sum(1 for r in self._recs.values() if r["state"] in OPEN_STATES and r["side"] == side and r.get("kind") != "btst")
         if n >= cap:
-            word = "buy" if side == "long" else "sell"
             return (f"{n} {word}-side calls are already running - they all depend on the market going the same way, "
                     f"so no more {word} calls until some finish.")
         return None
@@ -1037,16 +1183,16 @@ class Journal:
             if now < wait_until:
                 return f"Cooling off after a stop-loss on {symbol}: a new idea is allowed after {AD._hm(wait_until)}."
         with self._lock:
-            n_open = sum(1 for r in self._recs.values() if r["state"] in OPEN_STATES)
+            n_open = sum(1 for r in self._recs.values() if r["state"] in OPEN_STATES and r.get("kind") != "btst")
         cap = int(self.limits.get("max_open", MAX_OPEN))
         if cap and n_open >= cap:
             return f"{cap} calls are already running - finish some before taking more."
         lim = int(self.limits.get("day_stop", 0))
         if lim > 0:
             stops = self.day_stops(now)
-            if stops >= lim:
-                return (f"Daily safety stop: {stops} stop-losses have already hit today. No new calls for the rest of the day - "
-                        "the market is not rewarding trades today.")
+            if stops >= 2 * lim:                       # both sides keep failing: a really bad day, stop for everything
+                return (f"Daily safety stop: {stops} stop-losses have already hit today on both sides. No new calls for the "
+                        "rest of the day - the market is not rewarding trades today.")
         return None
 
     # -- writes -------------------------------------------------------------
@@ -1215,7 +1361,8 @@ class Scanner:
         self.fetch = fetch
         self.prefetch = prefetch
         self.cfg = {"enabled": True, "symbols": [], "tfs": ["15m"], "capital": 100000.0, "risk_pct": 1.0,
-                    "min_score": AD.MIN_SCORE, "fast": False}
+                    "min_score": AD.MIN_SCORE, "fast": False, "btst_on": True, "btst_score": BT.MIN_SCORE,
+                    "btst_cost": 0.25, "btst_max": BT.MAX_PER_DAY}
         self.status = {"last_scan": None, "scanned": 0, "issued_last": 0, "error": None, "scans": 0,
                        "last_track": None, "running": False}
         self._cfg_lock = threading.Lock()
@@ -1274,7 +1421,9 @@ class Scanner:
             self.status["running"] = True
             self.journal.sync()
             out["tracked"] = self.update_open(now)
-            if AD.session_open(now) and cfg["symbols"] and cfg["tfs"]:
+            if cfg.get("btst_on", True) and BT.in_window(now) and cfg["symbols"]:
+                self._scan_btst(now, cfg, out)          # 3:15 - 3:30 PM: the overnight (BTST) check replaces the intraday scan
+            elif AD.session_open(now) and cfg["symbols"] and cfg["tfs"]:
                 tfs = [t for t in cfg["tfs"] if t in AD.TRADE_TFS]
                 if self.prefetch is not None:
                     try:
@@ -1321,6 +1470,43 @@ class Scanner:
         except Exception as exc:
             out["errors"].append(f"saving: {exc}")
         return out
+
+    # -- BTST: once a day, in the last 15 minutes ---------------------------------------------------
+    def _scan_btst(self, now: pd.Timestamp, cfg: dict, out: dict) -> None:
+        cap = int(cfg.get("btst_max", BT.MAX_PER_DAY))
+        done_today = [r for r in self.journal.btst_records() if _ts(r["issued_at"]) is not None and _ts(r["issued_at"]).date() == now.date()]
+        if cap and len(done_today) >= cap:
+            return
+        syms = list(dict.fromkeys(list(cfg["symbols"]) + ["NIFTY 50"]))
+        if self.prefetch is not None:
+            try:
+                self.prefetch(syms, ["1d", "15m"])
+            except Exception as exc:
+                out["errors"].append(f"btst prefetch: {exc}")
+        try:
+            nifty = self.fetch("NIFTY 50", "1d")
+        except Exception:
+            nifty = None
+        scan = BT.scan(syms, lambda x: self.fetch(x, "1d"), lambda x: self.fetch(x, "15m"), nifty, now,
+                       float(cfg["capital"]), float(cfg["risk_pct"]), float(cfg.get("btst_score", BT.MIN_SCORE)),
+                       float(cfg.get("btst_cost", 0.25)), max(1, cap - len(done_today)))
+        out["scanned"] += scan["scanned"]
+        issued = []
+        for res in scan["calls"]:
+            rec = self.journal.issue_btst(res["plan"], now, cap, self.source)
+            if rec is not None:
+                issued.append(rec)
+        out["issued"].extend(issued)
+        out["btst"] = {"scanned": scan["scanned"], "passed": scan["passed"]}
+        out["errors"].extend(scan["errors"][:3])
+        summary = {"date": f"{now:%Y-%m-%d}", "time": f"{now:%H:%M}", "scanned": scan["scanned"], "passed": scan["passed"],
+                   "issued": [r["symbol"] + (" PE" if r["side"] == "short" else "") for r in issued],
+                   "market": scan["market"].get("note", ""),
+                   "near": [BT.near_summary(r) for r in scan["near"]]}
+        try:
+            self.journal.update_settings(btst_last=summary)
+        except Exception as exc:
+            out["errors"].append(f"btst summary: {exc}")
 
     # -- background thread --------------------------------------------------
     def _loop(self) -> None:
