@@ -190,7 +190,8 @@ def regime(df: Optional[pd.DataFrame]) -> dict:
 
 
 def market_context(bdone: Optional[Dict[str, pd.DataFrame]], tf: str, now=None) -> dict:
-    out = {"available": False, "bias": NAN, "label": "n/a", "regime": None, "key": None, "session": None, "state": None}
+    out = {"available": False, "bias": NAN, "label": "n/a", "regime": None, "key": None, "session": None, "state": None,
+           "day": None}
     if not bdone:
         return out
     key = MARKET_TF.get(tf, "1d")
@@ -208,8 +209,66 @@ def market_context(bdone: Optional[Dict[str, pd.DataFrame]], tf: str, now=None) 
         bias = (s1 or s2)["bias"]
     reg = regime(bdone.get(key))
     sess = DS.session_regime(bdone.get(key), key, now, bdone.get("1d")) if key in INTRADAY else None
+    day = DS.day_bias(bdone.get(key), key, now, bdone.get("1d")) if key in INTRADAY else None
     return {"available": True, "bias": float(bias), "label": E.dir_label(bias), "key": key,
-            "regime": reg, "session": sess, "state": DS.market_state(reg, sess)}
+            "regime": reg, "session": sess, "state": DS.market_state(reg, sess), "day": day}
+
+
+def stance(symbol: str, tf: str, done: Dict[str, pd.DataFrame], now, eng: Optional[dict] = None) -> dict:
+    """
+    ONE plain-language reading of an instrument, used by the Trade tab banner AND the Analyze tab headline, so the two can never
+    disagree. It reconciles three things that look at the same chart differently:
+      * the trend reading (moving averages + structure: slow, looks back 20-50 candles),
+      * the regime (is price actually going anywhere? sideways / zig-zag days are never tradable),
+      * how today is moving (up or down from the open and from yesterday's close).
+    {"ok", "word", "cls" ("buy" | "sell" | "avoid" | ""), "line", "bad", "state", "reasons", "trend", "day"}
+    """
+    out = {"ok": False, "word": "NO READING", "cls": "", "line": "Not enough candles to read this instrument.",
+           "bad": False, "state": None, "reasons": [], "trend": NAN, "day": None, "regime": None, "session": None}
+    df = (done or {}).get(tf)
+    if df is None or len(df) < 60:
+        return out
+    daily = done.get("1d")
+    reg = regime(df)
+    sess = DS.session_regime(df, tf, now, daily) if tf in INTRADAY else None
+    day = DS.day_bias(df, tf, now, daily) if tf in INTRADAY else None
+    ms = DS.market_state(reg, sess)
+    trend = float(eng["bias"]["score"]) if eng and eng.get("ok") else NAN
+    tlabel = E.dir_label(trend).lower() if math.isfinite(trend) else "unknown"
+    out.update(ok=True, state=ms, bad=ms["bad"], reasons=list(ms["reasons"]), trend=trend, day=day, regime=reg, session=sess)
+    day_ok = bool(day and day.get("available"))
+    if ms["bad"]:
+        word = "SIDEWAYS" if ms["state"] == "SIDEWAYS" else "CHOPPY"
+        line = (f"{AVOID_TEXT}. Price is going nowhere, so both buying and selling keep hitting stop-losses.")
+        if math.isfinite(trend) and abs(trend) >= 25:
+            line += (f" The trend indicators still read {tlabel} ({trend:+.0f}), but they look back 20-50 candles and price has made "
+                     "no real progress, so that reading is not a reason to trade now.")
+        out.update(word=f"{word} - AVOID", cls="avoid", line=line)
+        return out
+    day_s = float(day["score"]) if day_ok else 0.0
+    blend = (0.5 * trend + 0.5 * day_s) if (math.isfinite(trend) and day_ok) else (trend if math.isfinite(trend) else day_s)
+    word = "BULLISH" if blend >= 35 else "BEARISH" if blend <= -35 else "NEUTRAL"
+    cls = "buy" if word == "BULLISH" else "sell" if word == "BEARISH" else ""
+    parts = []
+    if math.isfinite(trend):
+        parts.append(f"Trend reading {tlabel} ({trend:+.0f})")
+    if day_ok:
+        parts.append(f"today {day['label'].lower()} ({day['chg_pct']:+.2f}%)")
+    detail = "; ".join(parts) + "."
+    if day_ok and math.isfinite(trend) and abs(trend) >= 25 and abs(day_s) >= 35 and trend * day_s < 0:
+        word = "FALLING DAY" if day_s < 0 else "RISING DAY"
+        cls = "sell" if day_s < 0 else "buy"
+        line = (f"{detail} Today moves against the bigger trend. "
+                + ("Sell-side (PUT) ideas are allowed with a smaller quantity; buying waits until the fall stops."
+                   if day_s < 0 else "Buy-side (CALL) ideas are allowed with a smaller quantity; selling waits until the rise stops."))
+    elif word == "BULLISH":
+        line = f"{detail} Buy-side (CALL) ideas are preferred; sell-side ideas are blocked unless the day turns."
+    elif word == "BEARISH":
+        line = f"{detail} Sell-side (PUT) ideas are preferred; buy-side ideas are blocked unless the day turns."
+    else:
+        line = f"{detail} No clear direction - only a clean setup at a strong level will pass."
+    out.update(word=word, cls=cls, line=line)
+    return out
 
 
 _MK_CACHE: dict = {}
@@ -246,6 +305,15 @@ def _nominal_step(symbol: str, price: float) -> float:
     return 200.0
 
 
+def fno_name(symbol: str) -> str:
+    s = symbol.upper().strip()
+    if s in ("NIFTY 50", "^NSEI", "NIFTY"):
+        return "NIFTY"
+    if s in ("BANK NIFTY", "BANKNIFTY", "^NSEBANK"):
+        return "BANKNIFTY"
+    return s
+
+
 def fno_plan(symbol: str, side: str, entry: float, stop: float, t1: float, t2: float, tf: str,
              capital: float, risk_pct: float) -> dict:
     """Which option to buy: Call for the BUY side, Put for the SELL side; which strike; what to watch."""
@@ -261,9 +329,11 @@ def fno_plan(symbol: str, side: str, entry: float, stop: float, t1: float, t2: f
            "At-the-money: it reacts fastest to a quick intraday move.")
     budget = capital * risk_pct / 100.0
     pretty = f"{pick:,.2f}".rstrip("0").rstrip(".")
+    plain = f"{pick:.2f}".rstrip("0").rstrip(".")
+    contract = f"{fno_name(symbol)} {plain} {'CE' if is_call else 'PE'}"
     return {
-        "type": kind, "short": "CE" if is_call else "PE",
-        "headline": f"BUY {kind}",
+        "type": kind, "short": "CE" if is_call else "PE", "contract": contract,
+        "headline": f"BUY {contract}",
         "strike": float(pick), "strike_text": f"about {pretty}", "strike_kind": "1 strike ITM" if swing else "ATM",
         "why": why, "budget": float(budget),
         "lines": [
@@ -364,6 +434,14 @@ def _assess(s: dict, ctx: dict) -> dict:
     sign = 1 if s["side"] == "long" else -1
     kind = s["kind"]
     price_done = lv["price"]
+    # which way is TODAY moving (this instrument, and the Nifty)? The slow trend tests lag a falling or rising day by hours.
+    od, md = ctx.get("own_day"), ctx.get("mkt_day")
+    own_ok = bool(od and od.get("available"))
+    mkt_ok = bool(md and md.get("available"))
+    day_al = sign * od["score"] / 100.0 if own_ok else 0.0
+    mkt_al = sign * md["score"] / 100.0 if mkt_ok else None
+    follow = bool(own_ok and day_al >= 0.35 and (ctx["is_index"] or mkt_al is None or mkt_al >= 0.2))
+    counter = False
     mode, entry, wait_note = None, s["entry"], ""
 
     if kind == "breakout_now" or (s["ready"] and kind in ("pullback", "rejection")):
@@ -460,28 +538,41 @@ def _assess(s: dict, ctx: dict) -> dict:
         worst = min(sign * v["bias"] for v in htf.values())
         al = float(np.mean([sign * v["bias"] for v in htf.values()])) / 100.0
         names = ", ".join(f"{TF_NAME.get(k, k)} {E.dir_label(v['bias']).lower()} ({v['bias']:+.0f})" for k, v in htf.items())
-        gate("Higher-timeframe direction", worst > LIMITS["htf_block"],
-             f"Bigger picture agrees or is neutral: {names}.", f"Bigger picture is against this trade: {names}.",
+        thr = (-101.0 if day_al >= 0.5 else -60.0) if follow else LIMITS["htf_block"]   # a clear move today outranks a lagging bigger-trend reading
+        day_note, al_eff = "", al
+        if follow and al < 0.3:
+            al_eff = max(al, 0.6 * day_al + 0.4 * al)
+            counter = al < 0.0
+            day_note = (f" Today's move agrees with this trade ({od['note']})"
+                        + (" - so it is allowed against the bigger trend, with a smaller quantity." if counter else "."))
+        gate("Higher-timeframe direction", worst > thr,
+             f"Bigger picture agrees or is neutral: {names}.{day_note}", f"Bigger picture is against this trade: {names}.",
              into="HTF trend")
-        pts = 20.0 * _clip(al / 0.5, 0.0, 1.0)
-        scored("HTF trend", pts, 20, _status(al >= 0.3, al >= 0.0), f"{names}.")
+        pts = 20.0 * _clip(al_eff / 0.5, 0.0, 1.0)
+        scored("HTF trend", pts, 20, _status(al_eff >= 0.3, al_eff >= 0.0), f"{names}.{day_note}")
     else:
         pts_max += 0.0
         rows.append(_row("HTF trend", "warn", "Higher-timeframe data not available - not scored.", gate=False))
         warns.append("Higher-timeframe data not available.")
+
+    vscale = ctx["vol_scale"] * (0.75 if counter else 1.0)
 
     # Nifty / market
     mk = ctx["market"]
     if ctx["is_index"]:
         scored("Nifty / market", 10.0, 10, "pass", "This instrument IS the market.")
     elif mk["available"]:
-        m = sign * mk["bias"] / 100.0
+        bias_eff, today_txt = mk["bias"], ""
+        if mkt_ok:
+            bias_eff = 0.5 * mk["bias"] + 0.5 * md["score"]
+            today_txt = f"; today it is {md['label'].lower()} ({md['chg_pct']:+.1f}%)"
+        m = sign * bias_eff / 100.0
         gate("Nifty direction", m > LIMITS["mkt_block"] / 100.0,
-             f"Nifty is {mk['label'].lower()} ({mk['bias']:+.0f}) - not against you.",
-             f"Nifty is {mk['label'].lower()} ({mk['bias']:+.0f}) - against a {_side_words(s['side'])['verb']} trade.",
+             f"Nifty is {mk['label'].lower()} ({mk['bias']:+.0f}){today_txt} - not against you.",
+             f"Nifty is {mk['label'].lower()} ({mk['bias']:+.0f}){today_txt} - against a {_side_words(s['side'])['verb']} trade.",
              into="Nifty / market")
         scored("Nifty / market", 10.0 * _clip((m + 0.25) / 0.75, 0.0, 1.0), 10, _status(m >= 0.25, m > -0.1),
-               f"Nifty ({TF_NAME.get(mk['key'], mk['key'])} + daily) reads {mk['label'].lower()} ({mk['bias']:+.0f}).")
+               f"Nifty ({TF_NAME.get(mk['key'], mk['key'])} + daily) reads {mk['label'].lower()} ({mk['bias']:+.0f}){today_txt}.")
     else:
         rows.append(_row("Nifty / market", "warn", "Nifty data not available - not scored.", gate=False))
         warns.append("Nifty data not available.")
@@ -489,13 +580,15 @@ def _assess(s: dict, ctx: dict) -> dict:
     # this timeframe trend
     tb = ctx["eng_bias"]
     if math.isfinite(tb):
-        x = sign * tb / 100.0
+        tb_eff = 0.5 * tb + 0.5 * od["score"] if own_ok else tb
+        x = sign * tb_eff / 100.0
+        tday = f" Today: {od['label'].lower()} ({od['chg_pct']:+.1f}%)." if own_ok else ""
         gate("This-timeframe trend", x > LIMITS["tf_block"] / 100.0,
-             f"The {TF_NAME.get(tf, tf)} trend ({ctx['eng_label'].lower()}) is not against you.",
-             f"The {TF_NAME.get(tf, tf)} trend is {ctx['eng_label'].lower()} - against this trade.",
+             f"The {TF_NAME.get(tf, tf)} trend ({ctx['eng_label'].lower()}) is not against you.{tday}",
+             f"The {TF_NAME.get(tf, tf)} trend is {ctx['eng_label'].lower()} - against this trade.{tday}",
              into="This timeframe trend")
         scored("This timeframe trend", 10.0 * _clip((x + 0.1) / 0.6, 0.0, 1.0), 10, _status(x >= 0.3, x > -0.1),
-               f"Trend, momentum and structure: {ctx['eng_label'].lower()} ({tb:+.0f}).")
+               f"Trend, momentum and structure: {ctx['eng_label'].lower()} ({tb:+.0f}).{tday}")
 
     # level quality
     strong_h = [h for h in s["hurdles"] if h["strength"] >= 50]
@@ -561,13 +654,13 @@ def _assess(s: dict, ctx: dict) -> dict:
          "Volatility is extreme - moves are too violent to size safely.", into="Volatility & stop size")
     vpts = 5.0 if (vr in ("Low", "Normal") and 0.4 <= risk_atr <= 1.6) else 3.0 if ok_vol else 0.0
     scored("Volatility & stop size", vpts, 5, _status(vpts >= 5, vpts >= 3),
-           f"{vr} volatility, stop {risk_atr:.1f} ATR." + (" Quantity is cut to " + f"{ctx['vol_scale'] * 100:.0f}% of normal."
-                                                          if ctx["vol_scale"] < 1.0 else ""))
+           f"{vr} volatility, stop {risk_atr:.1f} ATR." + (" Quantity is cut to " + f"{vscale * 100:.0f}% of normal."
+                                                          if vscale < 1.0 else ""))
 
     # sizing
-    size = E.position_size(ctx["capital"], ctx["risk_pct"], entry_r, stop_r, ctx["vol_scale"])
+    size = E.position_size(ctx["capital"], ctx["risk_pct"], entry_r, stop_r, vscale)
     if ctx["is_index"] and risk > 0:                  # an index has no shares: size it by risk, not by cash (it is traded as F&O)
-        units = int((ctx["capital"] * ctx["risk_pct"] / 100.0 * ctx["vol_scale"]) // risk)
+        units = int((ctx["capital"] * ctx["risk_pct"] / 100.0 * vscale) // risk)
         size = {"qty": units, "risk_amount": units * risk, "value": units * entry_r, "capped": False}
     gate("Position size", size["qty"] >= 1,
          f"Quantity {size['qty']} keeps the loss near Rs {size['risk_amount']:,.0f}.",
@@ -642,8 +735,9 @@ def evaluate(symbol: str, tf: str, raw: Dict[str, pd.DataFrame], bench_raw: Opti
     mk = _market_cached(bdone, tf, now)
     own_reg = regime(df)
     own_sess = DS.session_regime(df, tf, now, done.get("1d")) if tf in INTRADAY else None
+    own_day = DS.day_bias(df, tf, now, done.get("1d")) if tf in INTRADAY else None
     mkt_reg = mk["regime"] if mk.get("available") else None
-    res.update(regime=own_reg, market=mk, session=own_sess, market_state=mk.get("state"))
+    res.update(regime=own_reg, market=mk, session=own_sess, market_state=mk.get("state"), day=own_day)
 
     # ---- hard gates that apply before any setup is looked at ----------------
     pre_rows, pre_block = [], []
@@ -736,7 +830,8 @@ def evaluate(symbol: str, tf: str, raw: Dict[str, pd.DataFrame], bench_raw: Opti
     ema20 = float(E.ema(df["Close"], 20).iloc[-1])
     ctx = {"lv": lv, "live": live, "atr": atr, "tf": tf, "ema20": ema20, "htf": htf, "market": mk,
            "is_index": is_index, "eng_bias": eng_bias, "eng_label": eng_label, "vol_regime": vol_regime,
-           "vol_scale": vol_scale, "capital": capital, "risk_pct": risk_pct, "vsa": DS.vsa(df)}
+           "vol_scale": vol_scale, "capital": capital, "risk_pct": risk_pct, "vsa": DS.vsa(df),
+           "own_day": own_day, "mkt_day": (mk.get("day") if mk.get("available") else None)}
     assessed = []
     for s in lv["setups"]:
         if s["kind"] in ("breakout", "breakdown"):          # unconfirmed: only worth a "wait for the close" note
