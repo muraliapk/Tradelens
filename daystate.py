@@ -143,6 +143,66 @@ def session_regime(df: Optional[pd.DataFrame], tf: str, now=None, daily: Optiona
     return out
 
 
+def day_bias(df: Optional[pd.DataFrame], tf: str, now=None, daily: Optional[pd.DataFrame] = None) -> dict:
+    """
+    Which way is TODAY moving? -100 (clearly falling) .. +100 (clearly rising), from today's own candles only:
+    the move since the open and since yesterday's close, price against the day's average price, the last ~2 hours,
+    and where price sits in today's range. The slow trend tests (EMAs over many days) lag a falling or rising day by
+    hours, so a sell-side idea on a falling day used to be blocked by "the bigger trend is up". This is the check that
+    lets the advisor follow the day.
+    """
+    out = {"available": False, "score": 0.0, "direction": 0, "label": "Unknown", "chg_pct": NAN, "chg_open_pct": NAN,
+           "note": "Only intraday candles can be judged."}
+    if df is None or tf not in INTRADAY or len(df) < 30:
+        return out
+    day = (pd.Timestamp(now) if now is not None else df.index[-1]).normalize()
+    today = df[df.index.normalize() == day]
+    n = len(today)
+    if n < MIN_TODAY[tf]:
+        out["note"] = f"Only {n} candle(s) so far today - too early to say which way the day is moving."
+        return out
+    atr = _f(E.atr(df, 14).iloc[-1])
+    if not (atr > 0):
+        return out
+    atr_d = _daily_atr(daily, day, atr, tf)
+    o0 = float(today["Open"].iloc[0])
+    closes = today["Close"].to_numpy(dtype=float)
+    px = float(closes[-1])
+    prev = NAN
+    if daily is not None and len(daily):
+        dd = daily[daily.index.normalize() < day]
+        if len(dd):
+            prev = float(dd["Close"].iloc[-1])
+    ref_prev = prev if _ok(prev) and prev > 0 else o0
+    a_open = max(-1.0, min(1.0, (px - o0) / (0.6 * atr_d)))
+    a_prev = max(-1.0, min(1.0, (px - ref_prev) / (1.0 * atr_d)))
+    part_move = 45.0 * (0.6 * a_open + 0.4 * a_prev)
+    tp = (today["High"] + today["Low"] + today["Close"]) / 3.0
+    vol = today["Volume"]
+    if float(vol.sum()) > 0 and float((vol > 0).mean()) > 0.8:
+        avg_px = float(((tp * vol).cumsum() / vol.cumsum()).iloc[-1])
+    else:
+        avg_px = float(tp.expanding().mean().iloc[-1])
+    gap = px - avg_px
+    part_avg = 20.0 * (1.0 if gap > 0.1 * atr else -1.0 if gap < -0.1 * atr else 0.0)
+    w = min(WINDOW[tf], n)
+    base = closes[-w - 1] if n > w else o0
+    part_mom = 25.0 * max(-1.0, min(1.0, (px - float(base)) / (0.5 * atr_d)))
+    hi, lo = float(today["High"].max()), float(today["Low"].min())
+    pos = (px - lo) / (hi - lo) if hi > lo else 0.5
+    part_pos = 10.0 * (pos - 0.5) * 2.0
+    score = float(max(-100.0, min(100.0, part_move + part_avg + part_mom + part_pos)))
+    direction = 1 if score >= 35.0 else -1 if score <= -35.0 else 0
+    label = "Rising" if direction > 0 else "Falling" if direction < 0 else "Flat / mixed"
+    chg = (px / ref_prev - 1.0) * 100.0
+    chg_open = (px / o0 - 1.0) * 100.0
+    note = (f"{label}: {chg:+.2f}% from yesterday's close, {chg_open:+.2f}% from today's open, "
+            f"price is {'above' if gap > 0 else 'below'} the day's average price.")
+    out.update(available=True, score=score, direction=direction, label=label, chg_pct=float(chg),
+               chg_open_pct=float(chg_open), note=note)
+    return out
+
+
 def market_state(reg: Optional[dict], sess: Optional[dict]) -> dict:
     """One verdict for the Nifty from the trend test (advisor.regime) and the day test (session_regime)."""
     reg = reg or {}
