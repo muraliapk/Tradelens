@@ -410,6 +410,7 @@ def render_guide():
    executed and closed. Under them: the end-of-day report and overall performance.
 3. **BTST** - recorded automatically between 3:15 and 3:30 PM (see below). Day-by-day history is in the same tab.
 4. **Market** - indices, sectors and the pre-open status. **Analyze** - the full reading of one symbol. **Back-test** - the same rules on past candles.
+   **Strategy** - a separate rule set (candle volume + volume by price + price action + S1 / S2 / R1 / R2) with its own back-test; it does not change the calls above.
 5. **Settings** - capital and risk, safety limits, scanner, BTST, watchlist, backup.
 
 **Buy side and sell side (F&O)**
@@ -505,6 +506,8 @@ with tab_m:
     in_fragment(render_market)
 with tab_a:
     in_fragment(render_analyze)
+with tab_s:
+    in_fragment(render_strategy)
 with tab_b:
     in_fragment(render_btst)
 with tab_bt:
@@ -520,4 +523,4 @@ with tab_set:
 md('<div class="ml-foot">Educational Purpose Only · Market Lens is not a SEBI-registered advisor · nothing here is financial or '
    "trading advice · Stock and F&amp;O trading involve high risk.</div>")
 
-ML_DONE.append(4)        # end of part 4 - if this line is missing, the file was cut off while copying
+ML_DONE.append(5)        # end of part 5 - if this line is missing, the file was cut off while copying
