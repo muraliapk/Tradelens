@@ -122,8 +122,8 @@ if _flash:
     st.success(_flash)
 
 status_slot = st.empty()                      # filled below, once the settings are known
-TAB_NAMES = ["Trade", "Trades", "Market", "Analyze", "BTST", "Back-test", "Settings"]
-tab_t, tab_tr, tab_m, tab_a, tab_b, tab_bt, tab_set = st.tabs(TAB_NAMES)
+TAB_NAMES = ["Trade", "Trades", "Market", "Analyze", "Strategy", "BTST", "Back-test", "Settings"]
+tab_t, tab_tr, tab_m, tab_a, tab_s, tab_b, tab_bt, tab_set = st.tabs(TAB_NAMES)
 
 # ---- Settings tab (filled first so every other tab can read the values; the rest of it is added in the last part) ----
 with tab_set:
