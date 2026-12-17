@@ -1,18 +1,20 @@
 """
 Market Lens - personal market analysis tool (Streamlit).  Run locally:  streamlit run app.py
 
-This file only loads the app, which is kept in 4 shorter files so each can be copied / pasted from a phone:
+This file only loads the app, which is kept in 5 shorter files so each can be copied / pasted from a phone:
   ml_part1.py  settings, look and feel, data layer, charts
   ml_part2.py  Settings panel, status line, performance numbers, Trade tab (first half)
   ml_part3.py  today's support / resistance, Suggestion Box, Trade tab, Analyze, BTST
+  ml_strategy.py  Strategy tab (candle volume + price volume + price action + support / resistance)
   ml_part4.py  Market, Watchlist, Back-test, Pre-open, Guide and the page itself
 Other files: advisor.py (decides BUY side / SELL side / wait / avoid) - daystate.py (choppy-day check, today's levels) -
 preopen.py (pre-open status) - journal.py (calls, saving, scanner) - levels.py - engine.py - feed.py - backtest.py - scan_job.py.
+Strategy engines (no Streamlit inside): vp_engine.py (volume) - pa_engine.py (price action) - sr_engine.py (levels) - strategy.py (decision) - strategy_bt.py (back-test).
 Educational use only - not investment advice.
 """
 import os
 
-PARTS = ("ml_part1.py", "ml_part2.py", "ml_part3.py", "ml_part4.py")
+PARTS = ("ml_part1.py", "ml_part2.py", "ml_part3.py", "ml_strategy.py", "ml_part4.py")
 _HERE = os.path.dirname(os.path.abspath(__file__))
 ML_DONE = []
 
