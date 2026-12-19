@@ -5,7 +5,8 @@ found, tracked and recorded even when nobody has the website open.
 Every run (about every 10 minutes during market hours):
   1. loads the journal, watch-list and settings from the `data` branch of your repository,
   2. follows the running calls (entry, target 1 / 2, stop-loss, 3:15 PM square-off),
-  3. looks through the watch-list and records new calls that pass every check,
+  3. looks through the watch-list with the four-part 100-mark strategy: 80+ marks = a SUGGESTION is recorded, 90+ marks =
+     the call is EXECUTED (recorded and followed); after 3:00 PM the same check decides the end-of-day BTST,
   4. saves everything back and leaves a heartbeat, so the web app knows not to scan twice.
 
 Needs two environment variables (Actions provides both automatically): GITHUB_TOKEN and GITHUB_REPOSITORY.
@@ -18,9 +19,9 @@ import sys
 import pandas as pd
 
 import advisor as AD
-import daystate as DS
 import feed
 import journal as J
+import scorer as SC
 
 
 def build_store():
@@ -34,7 +35,7 @@ def build_store():
 
 def in_job_hours(now: pd.Timestamp) -> bool:
     mins = now.hour * 60 + now.minute
-    return now.weekday() < 5 and 9 * 60 <= mins <= 15 * 60 + 50
+    return now.weekday() < 5 and 9 * 60 <= mins <= 17 * 60
 
 
 def main() -> int:
@@ -50,27 +51,27 @@ def main() -> int:
         return 0
     cfg = journal.get_settings()
     symbols = feed.scan_universe(cfg.get("scan_scope", "both"), journal.get_watchlist())
-    tfs = [t for t in (cfg.get("scan_tfs") or ["15m"]) if t in AD.TRADE_TFS]
+    tfs = [t for t in (cfg.get("scan_tfs") or ["15m"]) if t in SC.INTRADAY]
     scanner = J.Scanner(journal, feed.fetch, feed.prefetch)
     scanner.configure(enabled=bool(cfg.get("scan_on", True)), symbols=symbols, tfs=tfs or ["15m"],
                       capital=float(cfg.get("capital", 100000.0)), risk_pct=float(cfg.get("risk_pct", 1.0)),
-                      min_score=float(cfg.get("min_score", AD.MIN_SCORE)),
-                      btst_on=bool(cfg.get("btst_on", True)), btst_score=float(cfg.get("threshold", 70)),
-                      btst_cost=float(cfg.get("cost_pct", 0.25)), btst_max=int(cfg.get("btst_max", 3)))
-    journal.set_limits(max_open=cfg.get("max_open", J.MAX_OPEN), day_stop=cfg.get("day_stop", J.DAY_STOP_LIMIT),
-                       same_side=cfg.get("same_side", J.MAX_SAME_SIDE))
-    DS.set_level(cfg.get("filter_level", "balanced"))
-    AD.set_first_entry(cfg.get("first_entry", AD.DEFAULT_FIRST_ENTRY))
+                      suggest_at=float(cfg.get("suggest_at", SC.DEFAULTS["suggest"])),
+                      execute_at=float(cfg.get("execute_at", SC.DEFAULTS["execute"])),
+                      btst_on=bool(cfg.get("btst_on", True)), btst_max=int(cfg.get("btst_max", 0) or 0),
+                      first_entry=str(cfg.get("first_entry", SC.DEFAULTS["first_entry"])))
+    journal.set_limits()                           # no caps and no "stop after N losses" - the strategy alone decides
     journal.beat(push=False)                       # saved together with whatever this run finds
     if cfg.get("scan_on", True):
         out = scanner.scan_once(now)
         print(f"Tracked {out['tracked']} running call(s); scanned {out['scanned']} ideas on {len(symbols)} symbols "
-              f"({', '.join(tfs) or '15m'}); new calls: {len(out['issued'])}")
+              f"({', '.join(tfs) or '15m'}); executed: {len(out['issued'])}; suggestions: {len(out['suggested'])}")
         for r in out["issued"]:
-            print(f"  NEW  {r['symbol']} {r['tf']} {r['side_text']} entry {r['entry']:.2f} stop {r['stop']:.2f} "
-                  f"T1 {r['t1']:.2f} T2 {r['t2']:.2f} (score {r['score']:.0f})")
+            print(f"  EXECUTE    {r['symbol']} {r['tf']} {r['side_text']} entry {r['entry']:.2f} stop {r['stop']:.2f} "
+                  f"T1 {r['t1']:.2f} T2 {r['t2']:.2f} ({r['score']:.1f} marks)")
+        for r in out["suggested"]:
+            print(f"  SUGGESTION {r['symbol']} {r['tf']} {r['side_text']} entry {r['entry']:.2f} ({r['score']:.1f} marks)")
         if out.get("btst"):
-            print(f"  BTST check (3:15-3:30 PM): {out['btst']['scanned']} symbols, {out['btst']['passed']} passed every check")
+            print(f"  BTST check (end of day): {out['btst']['scanned']} symbols, {out['btst']['passed']} met the strategy")
         for e in out["errors"][:5]:
             print("  note:", e)
         if out["scanned"] == 0 and AD.session_open(now) and symbols:
