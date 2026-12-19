@@ -37,16 +37,25 @@ import pandas as pd
 
 import advisor as AD
 import btst as BT
+import scorer as SC
 
 IST = timezone(timedelta(hours=5, minutes=30))
 T1_BOOK = 0.5                 # share of the position sold at Target 1
-COOLDOWN_BARS = 3             # bars to wait after a stop-loss before the same symbol/timeframe can be suggested again
-MAX_OPEN = 6                  # calls running at the same time, across all symbols
-DAY_STOP_LIMIT = 3            # stop-losses hit in one day, after which no new call is given that day (0 = off)
-MAX_SAME_SIDE = 4             # calls running on the same side (all buys / all sells are really ONE bet on the market)
+COOLDOWN_BARS = 0             # no cool-off: whatever meets the strategy is suggested (0 = off)
+MAX_OPEN = 0                  # no cap on calls running at the same time (0 = off)
+DAY_STOP_LIMIT = 0            # NO "stop after N losses" rule - the strategy alone decides (0 = off)
+MAX_SAME_SIDE = 0             # no cap on calls on one side (0 = off)
+SUGGEST_GAP_BARS = 4          # the same symbol / side is not suggested again within this many candles (stops repeat spam)
 DAILY_HOLD_BARS = 15          # time-stop for daily-timeframe calls
 
 OPEN_STATES = ("PENDING", "ACTIVE")
+
+
+def btst_time(now) -> bool:
+    """End-of-day BTST check: any trading day from 3:00 PM until late evening (no 3:15 - 3:30 window any more)."""
+    now = pd.Timestamp(now)
+    mins = now.hour * 60 + now.minute
+    return now.weekday() < 5 and 15 * 60 <= mins <= 23 * 60 + 30
 
 
 def ist_now() -> pd.Timestamp:
@@ -122,7 +131,22 @@ def make_record(plan: dict, now) -> dict:
         "exit_time": None, "exit_price": None, "pnl_per_share": None, "pnl_amount": None, "r_multiple": None,
         "last_price": float(plan["issued_price"]), "last_seen": None, "cursor": None, "updated_at": _iso(now),
         "source": "live", "rev": 1, "created_at": _iso(ist_now()),
+        "execute": bool(plan.get("execute", True)), "parts": jsonable(plan.get("parts")), "data": jsonable(plan.get("data")),
+        "scores": jsonable(plan.get("scores")), "vol_source": plan.get("vol_source", ""), "invalid": plan.get("invalid", ""),
     }
+    return jsonable(rec)
+
+
+def make_suggestion_record(plan: dict, now) -> dict:
+    """A SUGGESTION (80 - 89 marks): recorded, shown in the Suggestion Box, never executed, never followed."""
+    now = pd.Timestamp(now)
+    rec = make_record(dict(plan, entry_mode="limit"), now)
+    rec.update(
+        state="CLOSED", outcome="SUGGESTION", result="NOT_ENTERED", fill_price=None, entry_time=None, exit_time=_iso(now),
+        pnl_per_share=0.0, pnl_amount=0.0, r_multiple=0.0, execute=False,
+        cancel_reason="Suggestion only - %s marks; execution needs %s." % (SC._m(plan["score"]), SC._m(plan.get("execute_at", SC.DEFAULTS["execute"]))),
+        id=rec["id"] + "-SG",
+    )
     return jsonable(rec)
 
 
@@ -362,6 +386,9 @@ def _describe_btst(rec: dict, now: pd.Timestamp) -> dict:
                     "detail": f"Bought at {rec['fill_price']:,.2f}. Exit by {by} or at the stop / targets. Running P&L Rs {pnl:,.0f}."}
         return {"badge": "HOLDING OVERNIGHT", "tone": "info", "side": side, "window_open": False,
                 "detail": f"Bought at the close, {rec['fill_price']:,.2f}. Exit by {by}, or earlier at the stop-loss / targets."}
+    if oc == "SUGGESTION":
+        return {"badge": "BTST SUGGESTION", "tone": "info", "side": side, "window_open": False,
+                "detail": rec.get("cancel_reason") or "BTST suggestion only - below the execution marks."}
     if oc == "TIME_STOP":
         tone = "win" if (rec.get("pnl_amount") or 0) > 0 else "loss" if (rec.get("pnl_amount") or 0) < 0 else "neutral"
         return {"badge": "MORNING EXIT", "tone": tone, "side": side, "window_open": False,
@@ -407,6 +434,8 @@ def describe(rec: dict, now=None) -> dict:
             badge = "TARGET 1 HIT - CLOSED" if rec["t1_hit"] else "CLOSED AT " + ("SQUARE-OFF" if oc == "SESSION_END" else "TIME LIMIT")
             tone = "win" if rec["pnl_amount"] > 0 else "loss" if rec["pnl_amount"] < 0 else "neutral"
             detail = f"Closed at the {word}, {rec['exit_price']:,.2f}. Net Rs {rec['pnl_amount']:,.0f}."
+        elif oc == "SUGGESTION":
+            badge, tone, detail = "SUGGESTION ONLY", "info", rec.get("cancel_reason") or "Suggestion only - below the execution marks."
         elif oc == "EXPIRED":
             badge, tone, detail = "NOT TRIGGERED", "neutral", rec.get("cancel_reason") or "The order was not filled in time."
         else:
@@ -567,7 +596,7 @@ def status_word(rec: dict) -> str:
             return "Holding overnight"
         return "Active (T1 hit)" if rec.get("t1_hit") else "Active"
     if rec.get("fill_price") is None:
-        return "Not triggered" if oc == "EXPIRED" else "Cancelled"
+        return "Suggestion only" if oc == "SUGGESTION" else "Not triggered" if oc == "EXPIRED" else "Cancelled"
     if rec.get("kind") == "btst" and oc == "TIME_STOP":
         return "Morning exit"
     return {"TARGET2": "Target 2", "TARGET1_BE": "Target 1", "STOP": "Stop-loss", "SESSION_END": "Square-off",
@@ -888,7 +917,7 @@ class Journal:
         self._last_push = 0.0
         self._last_sync = 0.0
         self.last_remote_ok: Optional[str] = None
-        self.limits = {"max_open": MAX_OPEN, "day_stop": DAY_STOP_LIMIT, "same_side": MAX_SAME_SIDE}
+        self.limits = {"max_open": 0, "day_stop": 0, "same_side": 0}          # the strategy alone decides - no caps, no stop-after-losses
         self._load_local()
         if self.remote is not None:
             self.sync(force=True)
@@ -1094,23 +1123,36 @@ class Journal:
     def intraday_records(self) -> List[dict]:
         return [r for r in self.all() if r.get("kind") != "btst"]
 
-    def issue_btst(self, plan: dict, now, cap: int = BT.MAX_PER_DAY, source: str = "live") -> Optional[dict]:
-        """Freeze a BTST call. None if today's quota is used, the same call exists, or the symbol is already held overnight."""
+    def issue_btst(self, plan: dict, now, cap: int = 0, source: str = "live", suggestion: bool = False) -> Optional[dict]:
+        """
+        Freeze an end-of-day BTST record. suggestion=True records a BTST SUGGESTION (80-89 marks: shown, never followed);
+        otherwise it is a call (90+ marks) that is followed through the next morning. cap = max calls per day (0 = no cap).
+        One record per symbol per day - except that a suggestion may later be upgraded to a call. None if nothing was added.
+        """
         self.sync()
         now = pd.Timestamp(now)
         with self._lock:
             rec = make_btst_record(plan, now)
             rec["source"] = source
+            if suggestion:
+                rec.update(state="CLOSED", outcome="SUGGESTION", result="NOT_ENTERED", fill_price=None, entry_time=None,
+                           exit_time=_iso(now), pnl_per_share=0.0, pnl_amount=0.0, r_multiple=0.0, execute=False,
+                           cancel_reason="BTST suggestion only - %s marks; execution needs %s." % (
+                               SC._m(plan["score"]), SC._m(plan.get("execute_at", SC.DEFAULTS["execute"]))),
+                           id=rec["id"] + "-SG")
             today = [r for r in self._recs.values() if r.get("kind") == "btst" and _ts(r.get("issued_at")) is not None
                      and _ts(r["issued_at"]).date() == now.date()]
-            if cap and len(today) >= cap:
+            calls_today = [r for r in today if r.get("outcome") != "SUGGESTION"]
+            if not suggestion and cap and len(calls_today) >= cap:
                 return None
             if rec["id"] in self._recs:
                 return None
-            if any(r["symbol"] == rec["symbol"] for r in today):                    # one call per symbol per day, either side
+            if suggestion and any(r["symbol"] == rec["symbol"] for r in today):
                 return None
-            if any(r.get("kind") == "btst" and r["symbol"] == rec["symbol"] and r["state"] in OPEN_STATES
-                   for r in self._recs.values()):
+            if not suggestion and any(r["symbol"] == rec["symbol"] for r in calls_today):
+                return None
+            if not suggestion and any(r.get("kind") == "btst" and r["symbol"] == rec["symbol"] and r["state"] in OPEN_STATES
+                                      for r in self._recs.values()):
                 return None
             self._recs[rec["id"]] = rec
             self._save()
@@ -1129,13 +1171,9 @@ class Journal:
 
     # -- the rules that keep calls from piling up ---------------------------
     def set_limits(self, **kw) -> None:
-        """max_open, day_stop (0 = off), same_side. Unknown or invalid values are ignored."""
-        for k, v in kw.items():
-            if k in self.limits:
-                try:
-                    self.limits[k] = max(0, int(v))
-                except (TypeError, ValueError):
-                    pass
+        """Kept so older saved settings do no harm: every limit stays OFF (0). There is no "stop after N losses" rule."""
+        for k in self.limits:
+            self.limits[k] = 0
 
     def day_stops(self, now, side: Optional[str] = None) -> int:
         """Stop-losses that were hit on `now`'s date (entered intraday calls only; overnight BTST calls are not counted)."""
@@ -1152,47 +1190,15 @@ class Journal:
         return n
 
     def side_reason(self, side: str, now=None) -> Optional[str]:
-        """Why NO MORE calls on this side: too many already running, or this side keeps hitting its stop today.
-        The safety stop is per side - buys failing says nothing against a sell idea on a falling day (and the reverse)."""
-        word = "buy" if side == "long" else "sell"
-        lim = int(self.limits.get("day_stop", 0))
-        if lim > 0 and now is not None:
-            n = self.day_stops(now, side)
-            if n >= lim:
-                return (f"Safety stop for {word} calls: {n} {word}-side stop-losses already hit today - the market is not "
-                        f"rewarding {word}ing today. Calls on the other side are still allowed.")
-        cap = int(self.limits.get("same_side", 0))
-        if cap <= 0:
-            return None
-        with self._lock:
-            n = sum(1 for r in self._recs.values() if r["state"] in OPEN_STATES and r["side"] == side and r.get("kind") != "btst")
-        if n >= cap:
-            return (f"{n} {word}-side calls are already running - they all depend on the market going the same way, "
-                    f"so no more {word} calls until some finish.")
+        """No side limits any more: whatever meets the strategy is suggested. (Kept so older callers still work.)"""
         return None
 
     def block_reason(self, symbol: str, tf: str, now) -> Optional[str]:
-        now = pd.Timestamp(now)
+        """The only block: one running call per symbol - its levels stay locked until it finishes."""
         cur = self.open_for(symbol)
         if cur is not None:
             return (f"A {cur['side_text']} call for {symbol} ({cur['tf']}, issued {AD._hm(cur['issued_at'])}) is already "
                     "running - its levels are locked until it finishes.")
-        recent = self.latest_for(symbol, tf)
-        if recent is not None and recent["state"] == "CLOSED" and recent.get("outcome") == "STOP":
-            wait_until = _ts(recent["exit_time"]) + pd.Timedelta(minutes=COOLDOWN_BARS * AD.INTERVAL_MIN.get(tf, 1440))
-            if now < wait_until:
-                return f"Cooling off after a stop-loss on {symbol}: a new idea is allowed after {AD._hm(wait_until)}."
-        with self._lock:
-            n_open = sum(1 for r in self._recs.values() if r["state"] in OPEN_STATES and r.get("kind") != "btst")
-        cap = int(self.limits.get("max_open", MAX_OPEN))
-        if cap and n_open >= cap:
-            return f"{cap} calls are already running - finish some before taking more."
-        lim = int(self.limits.get("day_stop", 0))
-        if lim > 0:
-            stops = self.day_stops(now)
-            if stops >= 2 * lim:                       # both sides keep failing: a really bad day, stop for everything
-                return (f"Daily safety stop: {stops} stop-losses have already hit today on both sides. No new calls for the "
-                        "rest of the day - the market is not rewarding trades today.")
         return None
 
     # -- writes -------------------------------------------------------------
@@ -1209,6 +1215,27 @@ class Journal:
                 if r["symbol"] == rec["symbol"] and r["tf"] == rec["tf"] and r["anchor_time"] == rec["anchor_time"] \
                         and r["side"] == rec["side"]:
                     return None                                   # the same candle already produced this call
+            self._recs[rec["id"]] = rec
+            self._save()
+            out = json.loads(json.dumps(rec))
+        self._after_change(True)
+        return out
+
+    def issue_suggestion(self, plan: dict, now, source: str = "live", gap_bars: int = SUGGEST_GAP_BARS) -> Optional[dict]:
+        """Record a SUGGESTION (80-89 marks). None if the same symbol / side already has a record in the last few candles."""
+        self.sync()
+        now = pd.Timestamp(now)
+        with self._lock:
+            rec = make_suggestion_record(plan, now)
+            rec["source"] = source
+            if rec["id"] in self._recs:
+                return None
+            mins = max(1, int(gap_bars)) * AD.INTERVAL_MIN.get(plan["tf"], 15)
+            for r in self._recs.values():
+                if r["symbol"] == rec["symbol"] and r["tf"] == rec["tf"] and r["side"] == rec["side"] and r.get("kind") == rec.get("kind"):
+                    t = _ts(r.get("anchor_time"))
+                    if t is not None and abs((pd.Timestamp(rec["anchor_time"]) - t).total_seconds()) / 60.0 < mins:
+                        return None
             self._recs[rec["id"]] = rec
             self._save()
             out = json.loads(json.dumps(rec))
@@ -1407,13 +1434,36 @@ class Scanner:
 
     # -- scanning -----------------------------------------------------------
     def _frames(self, sym: str, tf: str) -> Dict[str, pd.DataFrame]:
-        keys = {tf, "1d"} | set(AD.HTF.get(tf, []))
-        return {k: self.fetch(sym, k) for k in keys}
+        """The candles the strategy reads: this timeframe + daily, and (Nifty / Bank Nifty only) an index-ETF volume PROXY."""
+        out = {k: self.fetch(sym, k) for k in {tf, "1d"}}
+        px = SC.PROXY.get(sym.upper())
+        if px:
+            try:
+                out["_proxy"] = self.fetch(px, tf)
+            except Exception:
+                pass
+        return out
+
+    def _params(self, cfg: dict) -> dict:
+        suggest = float(cfg.get("suggest_at", SC.DEFAULTS["suggest"]))
+        execute = float(cfg.get("execute_at", SC.DEFAULTS["execute"]))
+        suggest = max(50.0, min(100.0, suggest))
+        execute = max(suggest, min(100.0, execute))
+        return {"suggest": suggest, "execute": execute, "first_entry": cfg.get("first_entry") or SC.DEFAULTS["first_entry"]}
+
+    def _prefetch_list(self, symbols: List[str], tfs: List[str], out: dict) -> None:
+        if self.prefetch is None:
+            return
+        want = list(symbols) + [SC.PROXY[x.upper()] for x in symbols if x.upper() in SC.PROXY]
+        try:
+            self.prefetch(want, sorted(set(tfs) | {"1d"}))
+        except Exception as exc:
+            out["errors"].append(f"prefetch: {exc}")
 
     def scan_once(self, now=None) -> dict:
         now = pd.Timestamp(now) if now is not None else ist_now()
         cfg = self._cfg()
-        out = {"time": now, "tracked": 0, "scanned": 0, "issued": [], "errors": []}
+        out = {"time": now, "tracked": 0, "scanned": 0, "issued": [], "suggested": [], "errors": []}
         if not self._scan_lock.acquire(blocking=False):
             out["errors"].append("A scan is already running.")
             return out
@@ -1421,43 +1471,37 @@ class Scanner:
             self.status["running"] = True
             self.journal.sync()
             out["tracked"] = self.update_open(now)
-            if cfg.get("btst_on", True) and BT.in_window(now) and cfg["symbols"]:
-                self._scan_btst(now, cfg, out)          # 3:15 - 3:30 PM: the overnight (BTST) check replaces the intraday scan
+            if cfg.get("btst_on", True) and cfg["symbols"] and btst_time(now):
+                self._scan_btst(now, cfg, out)          # end of the day, no time window: BTST suggestions / calls from the same four-part strategy
             elif AD.session_open(now) and cfg["symbols"] and cfg["tfs"]:
-                tfs = [t for t in cfg["tfs"] if t in AD.TRADE_TFS]
-                if self.prefetch is not None:
-                    try:
-                        self.prefetch(list(cfg["symbols"]), sorted({*tfs, "1d", *[h for t in tfs for h in AD.HTF.get(t, [])]}))
-                    except Exception as exc:
-                        out["errors"].append(f"prefetch: {exc}")
-                bench = {}
-                for k in sorted({AD.MARKET_TF.get(t, "1d") for t in tfs} | {"1d"}):
-                    try:
-                        bench[k] = self.fetch("NIFTY 50", k)
-                    except Exception as exc:
-                        out["errors"].append(f"Nifty {k}: {exc}")
-                found = []
+                tfs = [t for t in cfg["tfs"] if t in SC.INTRADAY]
+                params = self._params(cfg)
+                self._prefetch_list(list(cfg["symbols"]), tfs, out)
+                calls, ideas = [], []
                 for tf in tfs:
                     for sym in cfg["symbols"]:
                         if self.journal.block_reason(sym, tf, now):
                             continue
                         try:
-                            res = AD.evaluate(sym, tf, self._frames(sym, tf), bench, now, cfg["capital"], cfg["risk_pct"],
-                                              None, cfg["min_score"], fast=bool(cfg.get("fast")))
+                            res = SC.evaluate(sym, tf, self._frames(sym, tf), None, now, cfg["capital"], cfg["risk_pct"], None, None,
+                                              params=params)
                             out["scanned"] += 1
                         except Exception as exc:
                             out["errors"].append(f"{sym} {tf}: {exc}")
                             continue
                         if res["action"] in ("ENTER_NOW", "PLACE_LIMIT") and res.get("plan"):
-                            found.append(res)
-                found.sort(key=lambda r: (r["action"] == "ENTER_NOW", r["score"]), reverse=True)
-                for res in found:
-                    if self.journal.side_reason(res["plan"]["side"], now):
-                        continue
+                            calls.append(res)
+                        elif res["action"] == "SUGGEST" and res.get("plan"):
+                            ideas.append(res)
+                for res in sorted(calls, key=lambda r: r["score"], reverse=True):
                     rec = self.journal.issue(res["plan"], now, self.source)
                     if rec is not None:
                         out["issued"].append(rec)
-            self.status.update(last_scan=now, scanned=out["scanned"], issued_last=len(out["issued"]),
+                for res in sorted(ideas, key=lambda r: r["score"], reverse=True):
+                    rec = self.journal.issue_suggestion(res["plan"], now, self.source)
+                    if rec is not None:
+                        out["suggested"].append(rec)
+            self.status.update(last_scan=now, scanned=out["scanned"], issued_last=len(out["issued"]) + len(out["suggested"]),
                                scans=self.status["scans"] + 1, error=(out["errors"][0] if out["errors"] else None))
         except Exception as exc:
             self.status["error"] = f"{exc}"
@@ -1471,38 +1515,45 @@ class Scanner:
             out["errors"].append(f"saving: {exc}")
         return out
 
-    # -- BTST: once a day, in the last 15 minutes ---------------------------------------------------
+    # -- BTST: end of the day, any time after 3:00 PM (no window) --------------------------------------------
     def _scan_btst(self, now: pd.Timestamp, cfg: dict, out: dict) -> None:
-        cap = int(cfg.get("btst_max", BT.MAX_PER_DAY))
-        done_today = [r for r in self.journal.btst_records() if _ts(r["issued_at"]) is not None and _ts(r["issued_at"]).date() == now.date()]
-        if cap and len(done_today) >= cap:
+        cap = int(cfg.get("btst_max", 0) or 0)                   # 0 = no cap: whatever meets the strategy is recorded
+        params = self._params(cfg)
+        recs = self.journal.btst_records()
+        have = {r["symbol"] for r in recs if _ts(r["issued_at"]) is not None and _ts(r["issued_at"]).date() == now.date()}
+        todo = [s for s in dict.fromkeys(cfg["symbols"]) if s not in have]
+        if not todo:
             return
-        syms = list(dict.fromkeys(list(cfg["symbols"]) + ["NIFTY 50"]))
-        if self.prefetch is not None:
+        self._prefetch_list(todo, ["15m"], out)
+        scanned = passed = 0
+        issued, sugg, near = [], [], []
+        for sym in todo:
             try:
-                self.prefetch(syms, ["1d", "15m"])
+                res = SC.evaluate(sym, "15m", self._frames(sym, "15m"), None, now, cfg["capital"], cfg["risk_pct"], None, None,
+                                  params=params, mode="btst")
+                scanned += 1
             except Exception as exc:
-                out["errors"].append(f"btst prefetch: {exc}")
-        try:
-            nifty = self.fetch("NIFTY 50", "1d")
-        except Exception:
-            nifty = None
-        scan = BT.scan(syms, lambda x: self.fetch(x, "1d"), lambda x: self.fetch(x, "15m"), nifty, now,
-                       float(cfg["capital"]), float(cfg["risk_pct"]), float(cfg.get("btst_score", BT.MIN_SCORE)),
-                       float(cfg.get("btst_cost", 0.25)), max(1, cap - len(done_today)))
-        out["scanned"] += scan["scanned"]
-        issued = []
-        for res in scan["calls"]:
-            rec = self.journal.issue_btst(res["plan"], now, cap, self.source)
-            if rec is not None:
-                issued.append(rec)
+                out["errors"].append(f"BTST {sym}: {exc}")
+                continue
+            if res["action"] in ("ENTER_NOW", "PLACE_LIMIT") and res.get("plan"):
+                passed += 1
+                rec = self.journal.issue_btst(res["plan"], now, cap, self.source)
+                if rec is not None:
+                    issued.append(rec)
+            elif res["action"] == "SUGGEST" and res.get("plan"):
+                passed += 1
+                rec = self.journal.issue_btst(res["plan"], now, cap, self.source, suggestion=True)
+                if rec is not None:
+                    sugg.append(rec)
+            elif res.get("parts") and math.isfinite(res.get("score", float("nan"))) and res["score"] >= params["suggest"] - 10:
+                near.append("%s %s %.0f" % (sym, "BUY" if res.get("side") == "long" else "SELL", res["score"]))
+        out["scanned"] += scanned
         out["issued"].extend(issued)
-        out["btst"] = {"scanned": scan["scanned"], "passed": scan["passed"]}
-        out["errors"].extend(scan["errors"][:3])
-        summary = {"date": f"{now:%Y-%m-%d}", "time": f"{now:%H:%M}", "scanned": scan["scanned"], "passed": scan["passed"],
+        out["suggested"].extend(sugg)
+        out["btst"] = {"scanned": scanned, "passed": passed}
+        summary = {"date": f"{now:%Y-%m-%d}", "time": f"{now:%H:%M}", "scanned": scanned, "passed": passed,
                    "issued": [r["symbol"] + (" PE" if r["side"] == "short" else "") for r in issued],
-                   "market": scan["market"].get("note", ""),
-                   "near": [BT.near_summary(r) for r in scan["near"]]}
+                   "suggested": [r["symbol"] + (" PE" if r["side"] == "short" else "") for r in sugg], "near": near[:8]}
         try:
             self.journal.update_settings(btst_last=summary)
         except Exception as exc:
@@ -1519,8 +1570,8 @@ class Scanner:
                     self.journal.sync(max_age=0)        # the background job is doing the scanning - just stay in step
                     wait = 60.0
                 elif cfg["enabled"]:
-                    if AD.session_open(now):
-                        boundary = now.floor("5min")
+                    if AD.session_open(now) or (cfg.get("btst_on", True) and btst_time(now)):
+                        boundary = now.floor("5min" if AD.session_open(now) or (now.hour * 60 + now.minute) <= 16 * 60 + 30 else "30min")
                         due = self._last_boundary is None or boundary > self._last_boundary
                         if due and (now - boundary).total_seconds() >= 20:
                             self._last_boundary = boundary
