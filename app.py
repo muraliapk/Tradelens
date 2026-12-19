@@ -1,20 +1,24 @@
 """
 Market Lens - personal market analysis tool (Streamlit).  Run locally:  streamlit run app.py
 
+Four tabs: Dashboard, Trades, Market, Watchlist.
+The strategy has four parts, 25 marks each (candle volume, price volume, price action, support / resistance):
+80+ marks = a suggestion is recorded, 90+ marks = the call is executed.
+
 This file only loads the app, which is kept in 5 shorter files so each can be copied / pasted from a phone:
-  ml_part1.py  settings, look and feel, data layer, charts
-  ml_part2.py  Settings panel, status line, performance numbers, Trade tab (first half)
-  ml_part3.py  today's support / resistance, Suggestion Box, Trade tab, Analyze, BTST
-  ml_strategy.py  Strategy tab (candle volume + price volume + price action + support / resistance)
-  ml_part4.py  Market, Watchlist, Back-test, Pre-open, Guide and the page itself
-Other files: advisor.py (decides BUY side / SELL side / wait / avoid) - daystate.py (choppy-day check, today's levels) -
-preopen.py (pre-open status) - journal.py (calls, saving, scanner) - levels.py - engine.py - feed.py - backtest.py - scan_job.py.
-Strategy engines (no Streamlit inside): vp_engine.py (volume) - pa_engine.py (price action) - sr_engine.py (levels) - strategy.py (decision) - strategy_bt.py (back-test).
+  ml_part1.py  look and feel, data layer, charts (live button, move / zoom buttons)
+  ml_part2.py  settings, status line, reading a symbol, gauge / parts read-out, performance numbers
+  ml_part3.py  Dashboard (indices, today's lines, profit and loss, stock chart) and Settings
+  ml_part4.py  Trades (Suggestion Box, active / waiting / closed, totals, history, BTST)
+  ml_part5.py  Market, Watchlist, Back-test and the page itself
+Engines (no Streamlit inside): scorer.py (the four-part marks) - vp_engine.py (volume) - pa_engine.py (price action) - sr_engine.py + daylevels.py
+(support / resistance) - scorer_bt.py (back-test) - flows.py (FII / DII timing, news record) - journal.py (records, saving, scanner) - advisor.py,
+engine.py, feed.py, preopen.py, scan_job.py.
 Educational use only - not investment advice.
 """
 import os
 
-PARTS = ("ml_part1.py", "ml_part2.py", "ml_part3.py", "ml_strategy.py", "ml_part4.py")
+PARTS = ("ml_part1.py", "ml_part2.py", "ml_part3.py", "ml_part4.py", "ml_part5.py")
 _HERE = os.path.dirname(os.path.abspath(__file__))
 ML_DONE = []
 
@@ -25,7 +29,7 @@ def _problem(text):
     _st.stop()
 
 
-_missing = [n for n in PARTS if not os.path.exists(os.path.join(_HERE, n))]
+_missing = [n for n in PARTS + ("scorer.py", "scorer_bt.py", "daylevels.py", "flows.py") if not os.path.exists(os.path.join(_HERE, n))]
 if _missing:
     _problem("These files are missing in the GitHub repository (upload them next to app.py): " + ", ".join(_missing))
 
