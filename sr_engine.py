@@ -143,7 +143,7 @@ def _reactions(A, a: int, i: int, lo: float, hi: float, role: str, F, p: dict):
     return cnt, (float(np.mean(rvs)) if rvs else float("nan"))
 
 
-def compute_zones(A, i: int, p: dict, since: Optional[int] = None) -> dict:
+def compute_zones(A, i: int, p: dict, since: Optional[int] = None, price: Optional[float] = None) -> dict:
     """All valid support / resistance zones as of candle i (a list; the caller picks S1, S2, R1, R2).
     since: candle where the current price structure began (the last confirmed break). A zone that price has come back to at
     least 3 times since then is judged on the volume traded SINCE then (the new distribution), not on the old structure."""
@@ -153,7 +153,7 @@ def compute_zones(A, i: int, p: dict, since: Optional[int] = None) -> dict:
         res["why"] = "not enough candles yet (%d of %d)" % (i - a + 1, p["min_window_bars"])
         return res
     atr = float(A["atr"][i])
-    price = float(A["c"][i])
+    price = float(A["c"][i]) if price is None else float(price)     # price: the reference for "below = support, above = resistance"
     if not atr > 0:
         res["why"] = "no volatility measure yet"
         return res
