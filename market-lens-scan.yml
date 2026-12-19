@@ -1,13 +1,13 @@
 # Market Lens background scanner. Finds, follows and records calls even when the website is closed.
-# Runs every 10 minutes on weekdays between 08:30 and 16:30 IST (cron uses UTC), plus a few extra runs between 3:15 and 3:30 PM IST
-# for the BTST check. The script itself exits quickly
-# outside 09:00-15:50 IST and on holidays when Yahoo has no new candles.
+# Runs every 10 minutes on weekdays between 08:30 and 16:20 IST (cron uses UTC), plus a few end-of-day runs
+# between 4:30 and 5:00 PM IST so the end-of-day BTST check sees the final candles of the day.
+# The script itself exits quickly outside 09:00-17:00 IST and on holidays when Yahoo has no new candles.
 name: Market Lens scan
 
 on:
   schedule:
     - cron: "*/10 3-10 * * 1-5"
-    - cron: "46,49,52,55,58 9 * * 1-5"      # 3:16 - 3:28 PM IST: extra runs for the BTST check (GitHub can start a run late)
+    - cron: "0,15,30 11 * * 1-5"      # 4:30, 4:45, 5:00 PM IST: end-of-day BTST check (GitHub can start a run late)
   workflow_dispatch: {}
 
 permissions:
