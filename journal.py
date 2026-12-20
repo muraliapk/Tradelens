@@ -37,6 +37,7 @@ import pandas as pd
 
 import advisor as AD
 import btst as BT
+import chain as CH
 import scorer as SC
 
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -133,6 +134,7 @@ def make_record(plan: dict, now) -> dict:
         "source": "live", "rev": 1, "created_at": _iso(ist_now()),
         "execute": bool(plan.get("execute", True)), "parts": jsonable(plan.get("parts")), "data": jsonable(plan.get("data")),
         "scores": jsonable(plan.get("scores")), "vol_source": plan.get("vol_source", ""), "invalid": plan.get("invalid", ""),
+        "chain": jsonable(plan.get("chain")),
     }
     return jsonable(rec)
 
@@ -1389,7 +1391,8 @@ class Scanner:
         self.prefetch = prefetch
         self.cfg = {"enabled": True, "symbols": [], "tfs": ["15m"], "capital": 100000.0, "risk_pct": 1.0,
                     "min_score": AD.MIN_SCORE, "fast": False, "btst_on": True, "btst_score": BT.MIN_SCORE,
-                    "btst_cost": 0.25, "btst_max": BT.MAX_PER_DAY}
+                    "btst_cost": 0.25, "btst_max": BT.MAX_PER_DAY,
+                    "chain_required": True, "chain_max_age": CH.DEFAULTS["chain_max_age"]}
         self.status = {"last_scan": None, "scanned": 0, "issued_last": 0, "error": None, "scans": 0,
                        "last_track": None, "running": False}
         self._cfg_lock = threading.Lock()
@@ -1451,6 +1454,16 @@ class Scanner:
         execute = max(suggest, min(100.0, execute))
         return {"suggest": suggest, "execute": execute, "first_entry": cfg.get("first_entry") or SC.DEFAULTS["first_entry"]}
 
+    def _chain_params(self, sym: str, tf: str, frames: dict, settings: dict, now, cfg: dict) -> dict:
+        """NIFTY 50 / BANK NIFTY only: the uploaded option-chain file (the latest one). Stocks and the back-test get {} - unchanged."""
+        if self.source != "live":
+            return {}
+        try:
+            spot = float(frames[tf]["Close"].iloc[-1])
+        except Exception:
+            spot = None
+        return CH.params_for(sym, settings, now, spot, bool(cfg.get("chain_required", True)), cfg.get("chain_max_age"))
+
     def _prefetch_list(self, symbols: List[str], tfs: List[str], out: dict) -> None:
         if self.prefetch is None:
             return
@@ -1478,13 +1491,15 @@ class Scanner:
                 params = self._params(cfg)
                 self._prefetch_list(list(cfg["symbols"]), tfs, out)
                 calls, ideas = [], []
+                settings = self.journal.get_settings() if self.source == "live" else {}
                 for tf in tfs:
                     for sym in cfg["symbols"]:
                         if self.journal.block_reason(sym, tf, now):
                             continue
                         try:
-                            res = SC.evaluate(sym, tf, self._frames(sym, tf), None, now, cfg["capital"], cfg["risk_pct"], None, None,
-                                              params=params)
+                            frames = self._frames(sym, tf)
+                            res = SC.evaluate(sym, tf, frames, None, now, cfg["capital"], cfg["risk_pct"], None, None,
+                                              params=dict(params, **self._chain_params(sym, tf, frames, settings, now, cfg)))
                             out["scanned"] += 1
                         except Exception as exc:
                             out["errors"].append(f"{sym} {tf}: {exc}")
