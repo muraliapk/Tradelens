@@ -22,11 +22,33 @@ def view_line(v: dict) -> str:
     if res is None:
         return ""
     sc = res.get("scores") or {}
+    if res.get("headline") in ("UPLOAD OPTION CHAIN", "OPTION CHAIN DISAGREES"):
+        return _short(res.get("when", ""))
     if sug is not None or res.get("action") == "SUGGEST":
         return f"Suggestion: {res.get('side_text', '')} · {SC._m(res['score'])} marks (execution needs {SC._m(execute_at)})"
     if sc.get("long") is not None and sc.get("short") is not None:
         return f"Marks: buy {SC._m(sc['long'])} · sell {SC._m(sc['short'])} - a suggestion needs {SC._m(suggest_at)}"
     return _short(res.get("when", ""))
+
+
+def chain_line(sym: str, now: pd.Timestamp, res: dict) -> str:
+    """One small line on the Nifty / Bank Nifty card: is a fresh option-chain file in use, and what does it say?"""
+    slot = CH.slot_for(sym)
+    if slot is None:
+        return ""
+    try:
+        st_ = CH.status(journal.get_settings().get(CH.KEY[slot]), now, chain_max_age)
+    except Exception:
+        return ""
+    ch = (res or {}).get("chain")
+    if st_["ok"] and ch:
+        until = hm(st_["valid_until"])
+        return (f'<div class="m">Option chain: <b>{esc(ch["bias"])}</b> ({ch["score"]:+.0f}) · PCR {ch["pcr"] if ch.get("pcr") else "–"} · '
+                f'file of {hm(st_["uploaded_at"])}, valid until {until}</div>')
+    if st_["ok"]:
+        return f'<div class="m">Option chain: file of {hm(st_["uploaded_at"])} is in use</div>'
+    tail = "" if chain_required else " (not required - the strategy runs without it)"
+    return f'<div class="m"><span class="ml-warn">Option chain: upload a fresh file in Market &gt; Option chain.</span>{esc(tail)}</div>'
 
 
 def index_cards(now: pd.Timestamp) -> list:
@@ -64,7 +86,7 @@ def index_cards(now: pd.Timestamp) -> list:
             f'<div class="p">{inr(ltp)}</div><div class="d">{chg_txt}</div>'
             f'<div class="m">Last candle {esc(raw.index[-1].strftime("%d %b %H:%M"))}</div>'
             f'<div class="lv">{cell("R2", "r")}{cell("R1", "r")}{cell("S1", "s")}{cell("S2", "s")}</div>'
-            f'<div class="m">{esc(pos)}</div><div class="m"><b>{esc(view_line(v))}</b></div>{vol}</div>')
+            f'<div class="m">{esc(pos)}</div><div class="m"><b>{esc(view_line(v))}</b></div>{chain_line(sym, now, res)}{vol}</div>')
     md('<div class="ml-ix">' + "".join(cards) + "</div>")
     trends = [trend_label(v["frames"]["15m"])[0] for v in views.values() if v["frames"].get("15m") is not None and len(v["frames"]["15m"])]
     if trends and all(t == "Sideways" for t in trends) and AD.session_open(now):
@@ -302,6 +324,12 @@ def render_settings() -> None:
             st.selectbox("No new suggestion before", _firsts, index=_firsts.index(first_entry) if first_entry in _firsts else 1, key="s_first",
                          on_change=save_settings, help="The first candles of the day are noisy. Last new entry is 2:45 PM; open trades are squared off at 3:15 PM.")
             st.caption("There is no cap on suggestions, no cool-down and no 'stop after losses' rule - whatever meets the strategy is suggested.")
+            st.checkbox("NIFTY / BANK NIFTY ideas need a fresh option-chain file", value=chain_required, key="s_chain_req", on_change=save_settings,
+                        help="ON: the index decision, stop-loss and targets are taken from the file you upload in Market > Option chain. "
+                             "With no valid file there is no index idea. OFF: the index runs on the price strategy alone. Stocks never use it.")
+            st.number_input("A chain file stays valid for (minutes)", min_value=15, max_value=240, value=int(min(240, max(15, chain_max_age))), step=15,
+                            key="s_chain_age", on_change=save_settings,
+                            help="The option chain changes all day, so an old file is ignored. Upload a new one and it replaces the old one at once.")
         elif sec == "Scanner":
             st.checkbox("Auto-scanner ON (records suggestions and calls by itself)", value=scan_on, key="s_scan", on_change=save_settings)
             st.multiselect("Scanner timeframes", list(SC.INTRADAY), default=scan_tfs, key="s_tfs", on_change=save_settings)
