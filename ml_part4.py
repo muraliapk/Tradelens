@@ -53,6 +53,14 @@ def trade_card(r: dict, now: pd.Timestamp) -> str:
         det = f'Running P&amp;L <b>{esc(money(pnl))}</b>'
     f = r.get("fno") or {}
     opt = (f'<div class="opt"><b>{esc(f.get("headline", ""))}</b> · strike {esc(f.get("strike_text", ""))}</div>' if (f and has_fno(r["symbol"])) else "")
+    ch = r.get("chain") or {}
+    if ch:                                                   # NIFTY / BANK NIFTY: the stop and targets came from the option-chain file
+        try:
+            up_t = pd.Timestamp(ch["uploaded_at"]).strftime("%H:%M")
+        except Exception:
+            up_t = "?"
+        opt += (f'<div class="opt">Stop-loss: {esc(r.get("stop_reason", ""))}<br>Option chain {esc(ch.get("bias", ""))} '
+                f'({ch.get("score", 0):+.0f}) · file of {esc(up_t)}</div>')
     kind = ("act" if r["state"] == "ACTIVE" else "wait" if r["state"] == "PENDING" else "sug" if r.get("outcome") == "SUGGESTION"
             else "" if r.get("fill_price") is not None else "skip")
     marks = f'<span class="ml-pill {"exe" if r.get("execute", True) and r.get("outcome") != "SUGGESTION" else "sug"}">{esc(SC._m(r["score"]))} marks</span>'
@@ -81,6 +89,9 @@ def _cards(items: list, now: pd.Timestamp, empty: str, with_parts: bool = False,
                                "Buyer / seller dominance is an estimate.")
                 if r.get("vol_source"):
                     st.caption("Volume: " + r["vol_source"])
+                if r.get("chain"):
+                    st.caption("Stop-loss: " + str(r.get("stop_reason", "")) + " · Target 1: " + str(r.get("t1_reason", ""))
+                               + " · Target 2: " + str(r.get("t2_reason", "")))
                 if r.get("invalid"):
                     st.caption(r["invalid"])
     if len(items) > limit:
