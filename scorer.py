@@ -33,6 +33,7 @@ import numpy as np
 import pandas as pd
 
 import advisor as AD
+import chain as CH
 import daylevels as DL
 import engine as E
 import pa_engine as PAE
@@ -360,6 +361,8 @@ def make_plan(ctx: dict, i: int, sgn: int, trig: Optional[dict], lv: Dict[str, O
         stop = max(highs) + pad
         if r1 is not None and r1["hi"] > max(highs) and r1["hi"] - max(highs) <= 0.5 * atr:
             stop, stop_reason = r1["hi"] + pad, "just above resistance R1 (%.2f)" % r1["price"]
+    if P.get("chain"):                                   # NIFTY / BANK NIFTY with a fresh option-chain file: stop and targets from the chain
+        return CH.build_plan(P["chain"], sgn, entry, atr, float(stop), P)
     risk = abs(entry - stop)
     plan = {"entry": entry, "stop": float(stop), "risk": float(risk), "t1": None, "t2": None, "rr1": None, "rr2": None,
             "stop_reason": stop_reason, "t1_reason": "", "t2_reason": "", "veto": [], "notes": []}
@@ -408,6 +411,9 @@ def part_sr(ctx: dict, i: int, sgn: int, plan: dict, lv: Dict[str, Optional[dict
     base = lv.get("S1") if sgn > 0 else lv.get("R1")
     opp = lv.get("R1") if sgn > 0 else lv.get("S1")
     nm_base, nm_opp = ("S1", "R1") if sgn > 0 else ("R1", "S1")
+    if plan.get("chain") is not None:                    # index with an option chain: room is measured to the OI wall the targets use
+        opp = plan.get("ahead_zone")
+        nm_opp = (opp or {}).get("label", "OI wall")
     who = "buyer" if sgn > 0 else "seller"
     if not has_levels or base is None:
         rows.append(_row("At a %s-dominant %s" % (who, "support" if sgn > 0 else "resistance"), 0, 8,
@@ -440,10 +446,16 @@ def part_sr(ctx: dict, i: int, sgn: int, plan: dict, lv: Dict[str, Optional[dict
         d = 4.0 if head >= 1.2 else 2.0 if head >= 0.6 else 0.0
         rows.append(_row("Not right under %s" % ("resistance" if sgn > 0 else "support"), d, 4, "%.1f ATR of free space before %s" % (max(head, 0.0), nm_opp)))
     else:
-        rows.append(_row("Room to the next line", 4, 7, "no %s line in range - room cannot be measured, so only part of the marks" % ("resistance" if sgn > 0 else "support")))
+        if plan.get("chain") is not None:
+            what = "key %s OI wall" % ("call" if sgn > 0 else "put")
+        else:
+            what = "%s line" % ("resistance" if sgn > 0 else "support")
+        rows.append(_row("Room to the next line", 4, 7, "no %s in range - room cannot be measured, so only part of the marks" % what))
         rows.append(_row("Not right under %s" % ("resistance" if sgn > 0 else "support"), 3, 4, "no line ahead"))
     ra = risk / atr if atr > 0 else 0.0
     c = 6.0 if 0.5 <= ra <= 1.8 else 3.0 if (0.3 <= ra < 0.5 or 1.8 < ra <= 2.5) else 0.0
+    if plan.get("chain") is not None:                    # the chain stop is wide on purpose (behind a wall / above the noise floor)
+        c = 6.0 if plan.get("chain_stop_ok") else 3.0
     rows.append(_row("Stop-loss distance", c, 6, "stop %.2f is %.2f ATR from the entry, %s" % (plan["stop"], ra, plan["stop_reason"])))
     pts = sum(r["pts"] for r in rows)
     text = "Support / resistance: " + ("; ".join("%s %.2f" % (n, lv[n]["price"]) for n in ("S2", "S1", "R1", "R2") if lv.get(n)) or "no valid lines")
@@ -561,9 +573,14 @@ def evaluate(symbol: str, tf: str, raw: Dict[str, pd.DataFrame], bench_raw=None,
     P = params_with(params)
     if min_score:
         P["suggest"] = float(min_score)
+    if mode == "btst":                                   # the end-of-day check does not use the intraday option-chain file
+        P.pop("chain", None)
+        P["chain_required"] = False
     res = AD._base(symbol, tf, now)
     res.update(min_score=P["suggest"], execute_at=P["execute"], scores=None, parts=None, data=None, levels=None, day=None,
                vol_source="", mode=mode)
+    res["chain"] = CH.brief(P["chain"]) if P.get("chain") else None
+    res["chain_status"] = P.get("chain_status")
     raw = {k: v for k, v in (raw or {}).items() if v is not None and len(v)}
     if tf not in INTRADAY:
         res.update(when="The strategy reads 5-, 15- and 60-minute candles.", blockers=["Unsupported timeframe."])
@@ -650,6 +667,19 @@ def evaluate(symbol: str, tf: str, raw: Dict[str, pd.DataFrame], bench_raw=None,
         res.update(action="NO_TRADE", headline="ON HOLD", when=block_reason)
         res["blockers"].append(block_reason)
         return res
+    # ---- NIFTY / BANK NIFTY decide on the uploaded option-chain file ------------------------------------------------
+    if is_index and gates and mode != "btst" and P.get("chain_required") and not P.get("chain"):
+        msg = P.get("chain_status") or "No option-chain file has been uploaded for %s." % symbol
+        res.update(action="NO_TRADE", headline="UPLOAD OPTION CHAIN",
+                   when="%s NIFTY / BANK NIFTY ideas are decided on the option-chain file - upload a fresh one in Market > Option chain." % msg)
+        res["blockers"].append(msg)
+        return res
+    chain_block = ""
+    if P.get("chain") and dec["action"] in ("EXECUTE", "SUGGEST"):
+        ok_c, why_c = CH.stance(P["chain"], best["side"], P)
+        if not ok_c:
+            chain_block = why_c
+            dec["action"], dec["reasons"], dec["veto"] = "NONE", [why_c], [why_c]
     if dec["action"] == "NONE":
         why = dec["reasons"][0] if dec["reasons"] else "the four parts do not add up to %s marks" % _m(P["suggest"])
         near = best["total"] >= P["suggest"] - 15.0
@@ -657,7 +687,8 @@ def evaluate(symbol: str, tf: str, raw: Dict[str, pd.DataFrame], bench_raw=None,
         wait_note = ""
         if best["trigger"] is not None and not best["parts"][2].get("confirmed"):
             wait_note = best["parts"][2]["rows"][1]["note"]
-        res.update(action="WAIT" if near else "NO_TRADE", headline="WAIT - NOT ENOUGH MARKS" if near else "NO TRADE",
+        res.update(action="WAIT" if near else "NO_TRADE",
+                   headline=("OPTION CHAIN DISAGREES" if chain_block else "WAIT - NOT ENOUGH MARKS" if near else "NO TRADE"),
                    when="Best side is %s with %s / 100 marks - %s." % ("BUY" if best["side"] == "long" else "SELL", _m(best["total"]), why),
                    watch=wait_note)
         res["blockers"] = list(dec["veto"]) or [why]
@@ -685,6 +716,8 @@ def evaluate(symbol: str, tf: str, raw: Dict[str, pd.DataFrame], bench_raw=None,
     if mode != "btst":
         exp = min(now + pd.Timedelta(minutes=4 * TF_MIN[tf]), now.normalize() + pd.Timedelta(hours=15))
     fno = AD.fno_plan(symbol, best["side"], pl["entry"], pl["stop"], pl["t1"], pl["t2"], tf, float(capital), float(risk_pct))
+    if P.get("chain"):                                   # real listed strike and premium from the file
+        fno = CH.decorate_fno(fno, P["chain"], best["side"], live, tf)
     conf = ", ".join("%s %s/%d" % (p["name"], _m(p["pts"]), p["max"]) for p in best["parts"])
     if execute and limit:
         headline = "%s - EXECUTE ON PULLBACK (%s marks)" % (sw["word"], _m(best["total"]))
@@ -711,6 +744,7 @@ def evaluate(symbol: str, tf: str, raw: Dict[str, pd.DataFrame], bench_raw=None,
         "fno": fno, "execute": bool(execute), "execute_at": P["execute"],
         "parts": [{"name": p["name"], "pts": p["pts"], "max": p["max"], "text": p["text"]} for p in best["parts"]],
         "data": res["data"], "scores": res["scores"], "vol_source": src,
+        "chain": pl.get("chain"), "ahead_zone": pl.get("ahead_zone"),
         "invalid": "A close %s %.2f cancels the idea." % ("below" if sgn > 0 else "above", pl["stop"]),
     }
     act = ("PLACE_LIMIT" if limit else "ENTER_NOW") if execute else "SUGGEST"
