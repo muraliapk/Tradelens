@@ -22,6 +22,7 @@ import streamlit as st
 import yfinance as yf
 
 import advisor as AD
+import chain as CH
 import daylevels as DL
 import engine as E
 import feed as FD
@@ -91,6 +92,30 @@ button[data-baseweb="tab"] { color: $SAND !important; border-radius:999px !impor
 button[data-baseweb="tab"][aria-selected="true"] { background: $PURPLE !important; color:#fff !important; box-shadow:0 6px 16px rgba(139,92,246,.45); }
 button[data-baseweb="tab"][aria-selected="true"] * { color:#fff !important; }
 div[data-baseweb="tab-highlight"], div[data-baseweb="tab-border"] { display:none !important; }
+/* main tabs: each has its own colour, so you always see which one you are in (Dashboard purple, Trades green, Market amber, Watchlist blue) */
+.st-key-main_tabs [data-baseweb="tab-list"] button[data-baseweb="tab"] { --tc:#8B5CF6; --tt:#FFFFFF; --tg:rgba(139,92,246,.50); }
+.st-key-main_tabs [data-baseweb="tab-list"] button[data-baseweb="tab"]:nth-of-type(1) { --tc:#8B5CF6; --tt:#FFFFFF; --tg:rgba(139,92,246,.50); }
+.st-key-main_tabs [data-baseweb="tab-list"] button[data-baseweb="tab"]:nth-of-type(2) { --tc:#2FBF71; --tt:#0B2417; --tg:rgba(47,191,113,.45); }
+.st-key-main_tabs [data-baseweb="tab-list"] button[data-baseweb="tab"]:nth-of-type(3) { --tc:#F4B942; --tt:#2A1E05; --tg:rgba(244,185,66,.45); }
+.st-key-main_tabs [data-baseweb="tab-list"] button[data-baseweb="tab"]:nth-of-type(4) { --tc:#38BDF8; --tt:#06283A; --tg:rgba(56,189,248,.45); }
+.st-key-main_tabs [data-baseweb="tab-list"] { gap:.12rem; }
+.st-key-main_tabs [data-baseweb="tab-list"] button[data-baseweb="tab"] { padding:.45rem .5rem !important; font-size:.88rem !important; }
+@media (max-width:390px) { .st-key-main_tabs [data-baseweb="tab-list"] { padding:.25rem; gap:.05rem; }
+  .st-key-main_tabs [data-baseweb="tab-list"] button[data-baseweb="tab"] { padding:.45rem .36rem !important; font-size:.82rem !important; } }
+.st-key-main_tabs [data-baseweb="tab-list"] button[data-baseweb="tab"]::before { content:""; display:inline-block; width:.4rem; height:.4rem; border-radius:50%;
+  background:var(--tc); margin-right:.28rem; vertical-align:middle; flex:none; }
+.st-key-main_tabs [data-baseweb="tab-list"] button[data-baseweb="tab"][aria-selected="true"] { background:var(--tc) !important; color:var(--tt) !important;
+  box-shadow:0 6px 16px var(--tg), 0 0 0 2px var(--tc); font-weight:800; }
+.st-key-main_tabs [data-baseweb="tab-list"] button[data-baseweb="tab"][aria-selected="true"] * { color:var(--tt) !important; }
+.st-key-main_tabs [data-baseweb="tab-list"] button[data-baseweb="tab"][aria-selected="true"]::before { background:var(--tt); }
+/* the small tabs inside a main tab (Today's best / Back-test) stay purple and plain */
+.st-key-main_tabs [data-baseweb="tab-panel"] [data-baseweb="tab-list"] button[data-baseweb="tab"]:nth-of-type(n) { --tc:#8B5CF6; --tt:#FFFFFF; --tg:rgba(139,92,246,.50); }
+.st-key-main_tabs [data-baseweb="tab-panel"] [data-baseweb="tab-list"] button[data-baseweb="tab"]:nth-of-type(n)::before { display:none; }
+.st-key-main_tabs [data-baseweb="tab-panel"] [data-baseweb="tab-list"] button[data-baseweb="tab"]:nth-of-type(n) { padding:.5rem 1.2rem !important; font-size:1rem !important; }
+.st-key-main_tabs [data-baseweb="tab-panel"] [data-baseweb="tab-list"] { gap:.3rem; }
+.ml-oc { display:grid; grid-template-columns:repeat(auto-fit,minmax(230px,1fr)); gap:.6rem; margin:.3rem 0 .8rem 0; }
+.ml-oc .b { border-radius:14px; padding:.55rem .85rem; font-size:.82rem; line-height:1.45; background:rgba(232,220,196,.07); border:1px solid rgba(232,220,196,.18); }
+.ml-oc .b.ok { border-left:4px solid $MINT; } .ml-oc .b.bad { border-left:4px solid $ROSE; }
 [data-testid="stExpander"] { border: 1px solid rgba(232,220,196,.18) !important; border-radius: 16px !important; background: rgba(0,0,0,.14) !important; }
 [data-testid="stExpander"] summary, [data-testid="stExpander"] summary * { color: $SAND !important; }
 [data-testid="stVerticalBlockBorderWrapper"] { border-color: rgba(232,220,196,.16) !important; border-radius: 16px !important; }
