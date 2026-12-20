@@ -27,7 +27,8 @@ def save_settings() -> None:
             suggest_at=float(ss.get("s_suggest", SC.DEFAULTS["suggest"])), execute_at=float(ss.get("s_execute", SC.DEFAULTS["execute"])),
             live_mode=bool(ss.get("s_live", True)), scan_on=bool(ss.get("s_scan", True)), scan_tfs=list(ss.get("s_tfs") or ["15m"]),
             scan_scope=str(ss.get("s_scope", "both")), btst_on=bool(ss.get("s_btst", True)),
-            first_entry=str(ss.get("s_first", SC.DEFAULTS["first_entry"])))
+            first_entry=str(ss.get("s_first", SC.DEFAULTS["first_entry"])),
+            chain_required=bool(ss.get("s_chain_req", True)), chain_max_age=float(ss.get("s_chain_age", CH.DEFAULTS["chain_max_age"])))
     except Exception:
         pass
 
@@ -42,12 +43,26 @@ scan_tfs = [t for t in (_ss("s_tfs", "scan_tfs", ["15m"]) or ["15m"]) if t in SC
 scan_scope = str(_ss("s_scope", "scan_scope", "both"))
 btst_on = bool(_ss("s_btst", "btst_on", True))
 first_entry = str(_ss("s_first", "first_entry", SC.DEFAULTS["first_entry"]))
+chain_required = bool(_ss("s_chain_req", "chain_required", True))
+chain_max_age = float(_ss("s_chain_age", "chain_max_age", CH.DEFAULTS["chain_max_age"]))
 SP = {"suggest": suggest_at, "execute": execute_at, "first_entry": first_entry}      # the strategy settings used everywhere
+
+def chain_params(sym: str, tf: str, frames: dict, now) -> dict:
+    """NIFTY 50 / BANK NIFTY only: the latest uploaded option-chain file for this index ({} for every other symbol)."""
+    if CH.slot_for(sym) is None:
+        return {}
+    try:
+        spot = float(frames[tf]["Close"].iloc[-1])
+    except Exception:
+        spot = None
+    return CH.params_for(sym, journal.get_settings(), now, spot, chain_required, chain_max_age)
+
 
 wl_list = journal.get_watchlist() or []
 universe = FD.scan_universe(scan_scope, wl_list)
 scanner.configure(enabled=bool(scan_on), symbols=universe, tfs=scan_tfs, capital=capital, risk_pct=risk_pct, suggest_at=suggest_at,
-                  execute_at=execute_at, first_entry=first_entry, btst_on=bool(btst_on), btst_max=0)
+                  execute_at=execute_at, first_entry=first_entry, btst_on=bool(btst_on), btst_max=0,
+                  chain_required=bool(chain_required), chain_max_age=float(chain_max_age))
 journal.set_limits()                                     # no limits of any kind: whatever meets the strategy is suggested
 scanner.start()
 
@@ -249,7 +264,8 @@ def build_view(sym: str, tf: str, now: pd.Timestamp) -> dict:
             out["rec"] = rec
             out["dlv"] = day_sr_for(sym, frames, rec["tf"], now)
             return out
-    res = SC.evaluate(sym, tf, frames, None, now, capital, risk_pct, journal.block_reason(sym, tf, now), None, params=SP)
+    res = SC.evaluate(sym, tf, frames, None, now, capital, risk_pct, journal.block_reason(sym, tf, now), None,
+                      params=dict(SP, **chain_params(sym, tf, frames, now)))
     out["res"] = res
     plan = res.get("plan")
     if res["action"] in ("ENTER_NOW", "PLACE_LIMIT") and plan:
@@ -349,19 +365,26 @@ def fno_calculator(rec: dict, sym: str, f: dict) -> None:
     with st.expander("F&O premium helper - lots and rough option prices"):
         st.caption(f"Every level (entry, stop-loss, targets) is on the {'index' if _is_index(sym) else 'stock'} itself - exit by those levels. "
                    "Type the lot size and the premium of the strike you picked (Yahoo has no live option premium, so nothing is guessed).")
+        cq = (f or {}).get("chain_quote") or {}                 # the real strike / premium from the uploaded option-chain file (NIFTY / BANK NIFTY)
         c1, c2 = st.columns(2)
         lot = c1.number_input("Lot size (see your broker)", min_value=1, value=int((SET.get("lots") or {}).get(sym, 1) or 1), step=1,
                               key=f"lot_{sym}", on_change=_save_lot, args=(sym,))
         try:
-            prem = c2.number_input("Option premium now (₹ per unit)", min_value=0.0, value=None, step=0.5, key=f"prem_{rec['id']}",
-                                   placeholder="from the option chain")
+            prem = c2.number_input("Option premium now (₹ per unit)", min_value=0.0, value=(float(cq["ltp"]) if cq.get("ltp") else None), step=0.5,
+                                   key=f"prem_{rec['id']}", placeholder="from the option chain")
         except TypeError:
-            prem = c2.number_input("Option premium now (₹ per unit)", min_value=0.0, value=0.0, step=0.5, key=f"prem_{rec['id']}")
+            prem = c2.number_input("Option premium now (₹ per unit)", min_value=0.0, value=float(cq.get("ltp") or 0.0), step=0.5, key=f"prem_{rec['id']}")
+        if cq.get("ltp"):
+            st.caption(f"Pre-filled from your option-chain file: {cq['strike']:,.0f} {cq['type']} last price ₹{cq['ltp']:,.2f}"
+                       + (f", spread {cq['spread_pct']:.1f}%" if cq.get("spread_pct") is not None else "")
+                       + ". It is a snapshot from when you uploaded the file - replace it with the live premium from your broker if it has moved.")
+            for w in cq.get("weak") or []:
+                st.caption("Liquidity: " + w)
         if not prem or prem <= 0:
             st.caption("Waiting for the premium.")
             return
         o = AD.option_exits(rec["side"], rec["entry"], rec["stop"], rec["t1"], rec["t2"], int(lot), float(prem), f.get("strike_kind", "ATM"),
-                            float(capital), float(risk_pct))
+                            float(capital), float(risk_pct), delta=(cq.get("delta_est") or None))
         html_table(pd.DataFrame([
             {"When": "Entry", f"{sym} level": rec["entry"], "Option premium (est.)": o["premium"]},
             {"When": "Stop-loss hit", f"{sym} level": rec["stop"], "Option premium (est.)": o["p_sl"]},
@@ -374,7 +397,8 @@ def fno_calculator(rec: dict, sym: str, f: dict) -> None:
         if o["lots"] == 0:
             note(f"Even 1 lot would lose about ₹{o['loss_lot']:,.0f} at the stop-loss - more than your risk of ₹{o['budget']:,.0f}. Skip it, "
                  "pick a cheaper strike, or raise the risk % in Dashboard → Settings.", "warn")
-        st.caption(f"Estimate: premium assumed to move about {o['delta']:.1f} of the {'index' if _is_index(sym) else 'stock'}'s move (est. delta). "
+        st.caption(f"Estimate: premium assumed to move about {o['delta']:.2f} of the {'index' if _is_index(sym) else 'stock'}'s move "
+                   f"({'est. delta from the neighbouring strikes in your file' if cq.get('delta_est') else 'est. delta'}). "
                    "Time decay and volatility are ignored - exit by the levels, not by the premium.")
 
 
