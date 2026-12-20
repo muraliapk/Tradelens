@@ -19,6 +19,7 @@ import sys
 import pandas as pd
 
 import advisor as AD
+import chain as CH
 import feed
 import journal as J
 import scorer as SC
@@ -58,7 +59,9 @@ def main() -> int:
                       suggest_at=float(cfg.get("suggest_at", SC.DEFAULTS["suggest"])),
                       execute_at=float(cfg.get("execute_at", SC.DEFAULTS["execute"])),
                       btst_on=bool(cfg.get("btst_on", True)), btst_max=int(cfg.get("btst_max", 0) or 0),
-                      first_entry=str(cfg.get("first_entry", SC.DEFAULTS["first_entry"])))
+                      first_entry=str(cfg.get("first_entry", SC.DEFAULTS["first_entry"])),
+                      chain_required=bool(cfg.get("chain_required", True)),
+                      chain_max_age=float(cfg.get("chain_max_age", CH.DEFAULTS["chain_max_age"])))
     journal.set_limits()                           # no caps and no "stop after N losses" - the strategy alone decides
     journal.beat(push=False)                       # saved together with whatever this run finds
     if cfg.get("scan_on", True):
