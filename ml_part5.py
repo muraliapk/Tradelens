@@ -321,15 +321,171 @@ def render_market() -> None:
         news_record((load_news(f"{now:%Y-%m-%d %H}:{now.minute // 10}") or {}).get("items") or [], now)      # major news is recorded whenever this tab is open
     except Exception:
         pass
-    view = st.radio("Show", ["Current market", "Pre-open", "Sentiment and FII / DII", "News"], index=1 if pre_now else 0, horizontal=True, key="mk_view", label_visibility="collapsed")
+    view = st.radio("Show", ["Current market", "Option chain", "Pre-open", "Sentiment and FII / DII", "News"], index=2 if pre_now else 0, horizontal=True, key="mk_view", label_visibility="collapsed")
     if view == "Current market":
         render_market_indices()
+    elif view == "Option chain":
+        render_option_chain()
     elif view == "Pre-open":
         render_preopen()
     elif view == "Sentiment and FII / DII":
         render_sentiment()
     else:
         render_news()
+
+
+# --------------------------------------------------------------------------
+# MARKET > OPTION CHAIN: one NSE option-chain CSV per index (NIFTY 50 and BANK NIFTY are kept apart).
+# A newly uploaded file REPLACES the old one - NIFTY / BANK NIFTY decisions always use only the latest file.
+# --------------------------------------------------------------------------
+def _oi_text(x) -> str:
+    x = abs(float(x or 0.0))
+    return "%.2f L" % (x / 1e5) if x >= 1e5 else "%.0fk" % (x / 1e3)
+
+
+def _chg_text(x) -> str:
+    x = float(x or 0.0)
+    return ("+" if x > 0 else "-" if x < 0 else "") + _oi_text(x)
+
+
+def _chain_spot(sym: str):
+    try:
+        return float(get_frames(sym, "15m")["15m"]["Close"].iloc[-1])
+    except Exception:
+        return None
+
+
+def _chain_strip(now: pd.Timestamp) -> None:
+    sets = journal.get_settings()
+    cells = []
+    for slot in CH.SLOTS:
+        s_ = CH.status(sets.get(CH.KEY[slot]), now, chain_max_age)
+        if s_["ok"]:
+            cells.append(f'<div class="b ok"><b>{esc(slot)}</b> · in use<br>file of {esc(hm(s_["uploaded_at"]))} · valid until {esc(hm(s_["valid_until"]))}</div>')
+        else:
+            cells.append(f'<div class="b bad"><b>{esc(slot)}</b> · not in use<br>{esc(s_["why"])}</div>')
+    md('<div class="ml-oc">' + "".join(cells) + "</div>")
+
+
+def _chain_upload(slot: str, now: pd.Timestamp) -> None:
+    ss = st.session_state
+    up = st.file_uploader(f"Upload the {slot} option-chain file (.csv from NSE)", type=["csv"], key="oc_file_" + slot,
+                          help="NSE website > Option Chain > pick the index and expiry > Download (.csv). Upload it as it is - do not rename or edit it. "
+                               "A new upload replaces the old file for this index.")
+    if up is None:
+        return
+    try:
+        parsed = CH.parse_csv(up.getvalue(), up.name)
+        CH.check_upload(parsed, slot, _chain_spot(slot))
+    except CH.ChainError as exc:
+        st.error(str(exc))
+        return
+    mark = (getattr(up, "file_id", None), up.name, parsed["sha"])
+    if ss.get("oc_done_" + slot) == mark:                # this very upload was already saved (the page just re-ran)
+        return
+    sets = journal.get_settings()
+    old = sets.get(CH.KEY[slot])
+    stored = CH.pack(parsed, slot, now, up.name, parsed.get("expiry"))
+    try:
+        an = CH.analyze(stored, _chain_spot(slot), now, {"chain_max_age": chain_max_age})
+        log = (list(sets.get(CH.LOG_KEY) or []) + [CH.log_entry(an, slot, up.name)])[-CH.LOG_KEEP:]
+    except CH.ChainError as exc:
+        st.error(str(exc))
+        return
+    journal.update_settings(**{CH.KEY[slot]: stored, CH.LOG_KEY: log})          # the old file is dropped here - only this one is kept
+    ss["oc_done_" + slot] = mark
+    same = bool(old and old.get("sha") == parsed["sha"])
+    ss["oc_flash"] = (f"{slot}: this is the same data as the file already loaded - its time was refreshed to {hm(now)}." if same else
+                      f"{slot}: new file loaded at {hm(now)}" + (f" - the file of {hm(old['uploaded_at'])} was replaced." if old else "."))
+    st.rerun()
+
+
+def _walls_table(walls: list) -> None:
+    if not walls:
+        st.caption("No open interest on this side within range.")
+        return
+    html_table(pd.DataFrame([{"Strike": f"{w['strike']:,.0f}", "Open interest": _oi_text(w["oi"]), "Change": _chg_text(w["chg"]),
+                              "Away": f"{w['dist']:,.0f} pts", "Reading (est.)": w["note"]} for w in walls]))
+
+
+def _chain_output(slot: str, now: pd.Timestamp) -> None:
+    stored = journal.get_settings().get(CH.KEY[slot])
+    if not stored or not stored.get("rows"):
+        note(f"No file for {slot} yet. Upload today's option-chain CSV above - the analysis appears here and {slot} ideas start using it.", "accent")
+        return
+    s_ = CH.status(stored, now, chain_max_age)
+    spot = _chain_spot(slot)
+    try:
+        an = CH.analyze(stored, spot, now, {"chain_max_age": chain_max_age})
+    except CH.ChainError as exc:
+        st.error(str(exc))
+        return
+    if s_["ok"]:
+        note(f"In use: the file uploaded at {hm(s_['uploaded_at'])} ({s_['age_min']:.0f} min ago), valid until {hm(s_['valid_until'])}. "
+             f"{slot} decisions read only this file; upload a newer one and it replaces this one at once.", "good")
+    else:
+        note(f"{s_['why']} Decisions are NOT using this file. The numbers below are from the old file, for reference only.", "warn")
+    for n_ in an["notes"]:
+        note(n_, "warn")
+    ex = an.get("expiry")
+    items = [("Chain bias (est.)", f"{an['bias']} · {an['strength']}", f"score {an['bias_score']:+.0f} from PCR, fresh OI and wall layout",
+              "win" if an["bias"] == "Bullish" else "loss" if an["bias"] == "Bearish" else ""),
+             ("Index level", inr(an["spot"]), an["spot_src"]),
+             ("PCR (open interest)", f"{an['pcr_oi']:.2f}" if an.get("pcr_oi") else "n/a", "put OI ÷ call OI"
+              + (f" · volume {an['pcr_vol']:.2f}" if an.get("pcr_vol") else "")),
+             ("Max pain", inr(an["max_pain"], 0) if an.get("max_pain") else "n/a", "strike where option buyers lose most (est.)"),
+             ("Expected move", f"±{an['straddle']:,.0f} pts" if an.get("straddle") else "n/a",
+              (f"{an['exp_move_pct']:.2f}% until expiry" if an.get("exp_move_pct") else "") + (f" · {pd.Timestamp(ex):%d %b} expiry" if ex else "")),
+             ("A normal day's move", f"~{an['day_move']:,.0f} pts" if an.get("day_move") else "n/a",
+              f"from ATM IV {an['iv_atm']:.1f}% (est.)" if an.get("iv_atm") else "")]
+    tiles(items)
+    for ln in an["lines"]:
+        st.markdown("• " + ln)
+    eyebrow("Resistance - biggest call open interest above the price")
+    _walls_table(an["res_walls"])
+    eyebrow("Support - biggest put open interest below the price")
+    _walls_table(an["sup_walls"])
+    st.caption("Call open interest is read as resistance and put open interest as support - that is an assumption (est.), not a fact: option writers "
+               "can also be hedging. A wall that is shedding open interest is weakening; one that is adding is getting stronger.")
+    with st.expander(f"What this file changes for {slot} trades", expanded=False):
+        fl = max(float(CH.DEFAULTS["chain_noise_frac"]) * float(an["day_move"] or 0.0), 0.0)
+        st.markdown(
+            "• **Stop-loss** goes behind the nearest big option-chain wall that is far enough from the entry - at least 1.25 ATR or "
+            f"{CH.DEFAULTS['chain_noise_frac'] * 100:.0f}% of a normal day's move{(' (about ' + format(fl, ',.0f') + ' points today)') if fl else ''}, "
+            "whichever is bigger. It is never tighter than the old price-only stop. A wider stop means a smaller quantity, so the rupee risk stays the same.\n"
+            "• **Targets** stop just before the next big wall on the other side, where price usually stalls.\n"
+            f"• **A strong lean against the idea** (chain score beyond ±{CH.DEFAULTS['chain_gate']:.0f}) skips it - for example a BUY idea while the chain leans bearish.\n"
+            "• **F&O helper** uses a real listed strike and its premium from this file (a snapshot).\n"
+            "• The 100 marks (candle volume, price volume, price action, support / resistance) are unchanged.")
+    c1, c2 = st.columns(2)
+    if c1.button(f"Remove the {slot} file", key="oc_clear_" + slot):
+        journal.update_settings(**{CH.KEY[slot]: None})
+        st.session_state.pop("oc_done_" + slot, None)
+        st.session_state["oc_flash"] = f"{slot}: file removed - {slot} ideas wait for a new upload."
+        st.rerun()
+    c2.caption(f"File: {stored.get('filename') or '-'} · {len(stored.get('rows') or [])} strikes kept")
+
+
+def render_option_chain() -> None:
+    now = J.ist_now()
+    fl = st.session_state.pop("oc_flash", None)
+    if fl:
+        st.success(fl)
+    note("NIFTY 50 and BANK NIFTY ideas are decided with the option-chain file you upload here - one file per index, kept apart. "
+         "Upload again whenever you like (say 9:15, then 10:00): the newest file replaces the old one and everything below follows it. "
+         "Stocks never use this file.", "accent")
+    _chain_strip(now)
+    slot = st.radio("Index", list(CH.SLOTS), horizontal=True, key="oc_slot", label_visibility="collapsed")
+    _chain_upload(slot, now)
+    _chain_output(slot, now)
+    log = list(journal.get_settings().get(CH.LOG_KEY) or [])
+    if log:
+        with st.expander(f"Upload history ({len(log)}) - a record only, decisions never use it", expanded=False):
+            html_table(pd.DataFrame([{"Uploaded": hm(x.get("uploaded_at")), "Date": str(x.get("uploaded_at", ""))[:10], "Index": x.get("symbol"),
+                                      "Bias": x.get("bias"), "Score": x.get("score"), "PCR": x.get("pcr"), "Max pain": x.get("max_pain")}
+                                     for x in reversed(log)]), max_rows=40)
+    st.caption("The option chain is a snapshot: it changes all day, so a file older than the validity time (Dashboard > Settings) is ignored. "
+               "NSE blocks cloud servers, so the file has to be uploaded by you.")
 
 
 # --------------------------------------------------------------------------
@@ -619,7 +775,8 @@ def in_fragment(fn, every=None) -> None:
 
 
 _live = bool(live_mode and AD.session_open(J.ist_now()))
-tab_d, tab_t, tab_m, tab_w = st.tabs(["Dashboard", "Trades", "Market", "Watchlist"])
+with _keyed_container("main_tabs"):                      # the key lets the stylesheet give every main tab its own colour
+    tab_d, tab_t, tab_m, tab_w = st.tabs(["Dashboard", "Trades", "Market", "Watchlist"])
 with tab_d:
     in_fragment(render_dashboard, 30 if _live else None)
     render_settings()
